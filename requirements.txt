@@ -1,0 +1,16 @@
+PySide6-Essentials==6.12.1
+pyvista==0.49.3
+pyvistaqt==0.14.1
+vtk==9.7.2
+numpy==2.5.5
+scipy==1.18.1
+trimesh==5.2.5
+shapely==2.2.0
+networkx==3.7
+rtree==1.4.1
+matplotlib==3.11.2
+yourdfpy==0.0.60
+xacrodoc==2.0.2
+jsonschema==4.26.0
+pytest==9.2.0
+pycollada==0.9.3

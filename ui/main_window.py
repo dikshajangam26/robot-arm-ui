@@ -1,0 +1,450 @@
+"""Main window: menus, toolbar, scene tree, properties panel and the 3D view."""
+from __future__ import annotations
+
+import json
+from collections import defaultdict
+from pathlib import Path
+
+from PySide6 import QtCore, QtGui, QtWidgets
+
+from core.backend import BackendError, LocalBackend, MoveItBackend
+from core.model.mesh_io import SUPPORTED, MeshLoadError, MeshReport, load_mesh
+from core.model.robot_loader import (ROBOT_SUFFIXES, RobotLoadError, RobotModel, load_robot,
+                                     parse_xacro_args)
+from ui.joint_panel import JointPanel
+from ui.moveit_panel import MoveItPanel
+from ui.viewport import VIEWS, Viewport, polydata_from_trimesh
+
+COLORS = ["#4c9be8", "#e8a24c", "#6fcf97", "#bb6bd9", "#eb5757"]
+NAME_ROLE = QtCore.Qt.ItemDataRole.UserRole          # object name / link name / joint name
+KIND_ROLE = QtCore.Qt.ItemDataRole.UserRole + 1      # "object", "link" or "joint"
+NO_ROBOT_TEXT = "Robot (not loaded yet)"
+HINT_TEXT = "Select something in the Scene panel to see its details."
+MAX_RECENT = 5
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_MOVEIT_FOLDER = PROJECT_ROOT / "ros_ws" / "src"   # where the MoveIt Setup Assistant output goes
+
+
+class MainWindow(QtWidgets.QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Robot Arm UI")
+        self.resize(1280, 800)
+        self.settings = QtCore.QSettings("Spaceborn", "RobotArmUI")
+        self.reports: dict[str, MeshReport] = {}
+        self.robot: RobotModel | None = None
+        self.backends = {b.name: b for b in (LocalBackend(), MoveItBackend())}
+        self.backend = self.backends["Local"]
+
+        self.viewport = Viewport(self)
+        self.setCentralWidget(self.viewport)
+        self._make_docks()
+        self._make_actions()
+        self._make_menus_and_toolbar()
+        self.statusBar().showMessage("Ready. Use File > Open robot... or File > Open mesh..., or drop a file here.")
+        self.setAcceptDrops(True)
+        geometry = self.settings.value("geometry")
+        if geometry:
+            self.restoreGeometry(geometry)
+
+    # ---- building the window -------------------------------------------
+    def _make_docks(self) -> None:
+        self.tree = QtWidgets.QTreeWidget()
+        self.tree.setHeaderLabel("Scene")
+        self.robot_item = QtWidgets.QTreeWidgetItem(self.tree, [NO_ROBOT_TEXT])
+        self.robot_item.setForeground(0, QtGui.QBrush(QtGui.QColor("gray")))
+        self.objects_item = QtWidgets.QTreeWidgetItem(self.tree, ["Objects"])
+        self.objects_item.setExpanded(True)
+        self.tree.itemSelectionChanged.connect(self._on_selection)
+        scene_dock = QtWidgets.QDockWidget("Scene", self)
+        scene_dock.setObjectName("sceneDock")
+        scene_dock.setWidget(self.tree)
+        self.addDockWidget(QtCore.Qt.DockWidgetArea.LeftDockWidgetArea, scene_dock)
+
+        self.props = QtWidgets.QPlainTextEdit()
+        self.props.setReadOnly(True)
+        self.props.setFont(QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.SystemFont.FixedFont))
+        self.props.setPlainText(HINT_TEXT)
+        props_dock = QtWidgets.QDockWidget("Properties", self)
+        props_dock.setObjectName("propsDock")
+        props_dock.setWidget(self.props)
+        self.addDockWidget(QtCore.Qt.DockWidgetArea.RightDockWidgetArea, props_dock)
+
+        self.joint_panel = JointPanel()
+        self.joint_panel.valuesChanged.connect(self._apply_pose)
+        self.joint_panel.toolFrameChanged.connect(self._apply_pose)
+        joints_dock = QtWidgets.QDockWidget("Joints and tool pose", self)
+        joints_dock.setObjectName("jointsDock")
+        joints_dock.setWidget(self.joint_panel)
+        self.addDockWidget(QtCore.Qt.DockWidgetArea.RightDockWidgetArea, joints_dock)
+        self.splitDockWidget(props_dock, joints_dock, QtCore.Qt.Orientation.Vertical)
+        folders = [str(DEFAULT_MOVEIT_FOLDER)] + [f for f in self._json_setting("moveit_folders", []) if f != str(DEFAULT_MOVEIT_FOLDER)]
+        self.moveit_panel = MoveItPanel(folders, str(self.settings.value("moveit_package", "") or ""))
+        self.moveit_panel.foldersChanged.connect(self._save_moveit_folders)
+        self.moveit_panel.packageChanged.connect(lambda path: self.settings.setValue("moveit_package", path))
+        self.moveit_dock = QtWidgets.QDockWidget("MoveIt", self)
+        self.moveit_dock.setObjectName("moveitDock")
+        self.moveit_dock.setWidget(self.moveit_panel)
+        self.addDockWidget(QtCore.Qt.DockWidgetArea.BottomDockWidgetArea, self.moveit_dock)
+        self.resizeDocks([self.moveit_dock], [250], QtCore.Qt.Orientation.Vertical)
+        self.resizeDocks([scene_dock, props_dock], [280, 400], QtCore.Qt.Orientation.Horizontal)
+        self.resizeDocks([props_dock, joints_dock], [300, 500], QtCore.Qt.Orientation.Vertical)
+
+    def _make_actions(self) -> None:
+        def act(text, slot, shortcut=None, checkable=False, checked=False):
+            a = QtGui.QAction(text, self)
+            a.setCheckable(checkable)
+            if checkable:
+                a.setChecked(checked)
+                a.toggled.connect(slot)
+            else:
+                a.triggered.connect(lambda _=False: slot())
+            if shortcut:
+                a.setShortcut(shortcut)
+            return a
+
+        self.open_robot_act = act("Open robot...", self.open_robot_dialog, "Ctrl+R")
+        self.close_robot_act = act("Close robot", self.close_robot)
+        self.add_pkg_act = act("Add package folder...", self.add_package_folder)
+        self.add_moveit_folder_act = act("Add MoveIt config folder...", lambda: self.moveit_panel.add_folder_dialog())
+        self.open_act = act("Open mesh...", self.open_dialog, "Ctrl+O")
+        self.remove_act = act("Remove selected object", self.remove_selected, "Delete")
+        self.clear_act = act("Clear all objects", self.clear_objects)
+        self.quit_act = act("Quit", self.close, "Ctrl+Q")
+        self.grid_act = act("Floor grid", self.viewport.set_grid_visible, checkable=True, checked=True)
+        self.axes_act = act("Origin axes", self.viewport.set_axes_visible, checkable=True, checked=True)
+        self.view_acts = []
+        for i, name in enumerate(VIEWS, start=1):
+            a = QtGui.QAction(name, self)
+            a.setShortcut(f"Ctrl+{i}")
+            a.triggered.connect(lambda _=False, n=name: self.viewport.set_view(n))
+            self.view_acts.append(a)
+
+    def _make_menus_and_toolbar(self) -> None:
+        file_menu = self.menuBar().addMenu("&File")
+        file_menu.addAction(self.open_robot_act)
+        self.recent_menu = file_menu.addMenu("Recent robots")
+        file_menu.addActions([self.add_pkg_act, self.close_robot_act])
+        file_menu.addAction(self.add_moveit_folder_act)
+        file_menu.addSeparator()
+        file_menu.addActions([self.open_act, self.remove_act, self.clear_act])
+        file_menu.addSeparator()
+        file_menu.addAction(self.quit_act)
+        view_menu = self.menuBar().addMenu("&View")
+        view_menu.addActions(self.view_acts)
+        view_menu.addSeparator()
+        view_menu.addActions([self.grid_act, self.axes_act])
+        view_menu.addSeparator()
+        view_menu.addAction(self.moveit_dock.toggleViewAction())
+        self._refresh_recent_menu()
+
+        bar = self.addToolBar("Main")
+        bar.setObjectName("mainBar")
+        bar.addAction(self.open_robot_act)
+        bar.addAction(self.open_act)
+        bar.addWidget(QtWidgets.QLabel("  Mesh units: "))
+        self.units = QtWidgets.QComboBox()
+        self.units.addItems(["mm", "m"])
+        self.units.setToolTip("The unit the numbers inside an STL/OBJ object file are in (robot files are always metres)")
+        bar.addWidget(self.units)
+        bar.addSeparator()
+        bar.addActions(self.view_acts)
+        bar.addSeparator()
+        bar.addWidget(QtWidgets.QLabel(" Backend: "))
+        self.backend_combo = QtWidgets.QComboBox()
+        for i, backend in enumerate(self.backends.values()):
+            self.backend_combo.addItem(backend.name)
+            self.backend_combo.setItemData(i, backend.status_text, QtCore.Qt.ItemDataRole.ToolTipRole)
+            if not backend.available:
+                self.backend_combo.model().item(i).setEnabled(False)  # greyed out until it can be used
+        self.backend_combo.setCurrentText(self.backend.name)
+        self.backend_combo.currentTextChanged.connect(self._on_backend_changed)
+        bar.addWidget(self.backend_combo)
+        self.backend_label = QtWidgets.QLabel(self.backend.status_text)
+        self.statusBar().addPermanentWidget(self.backend_label)
+
+    # ---- settings helpers ----------------------------------------------
+    def _json_setting(self, key: str, default):
+        try:
+            return json.loads(self.settings.value(key, "") or "null") or default
+        except (ValueError, TypeError):
+            return default
+
+    def _last_dir(self) -> str:
+        return str(self.settings.value("last_dir", str(Path.home())))
+
+    # ---- robot ------------------------------------------------------------
+    def open_robot_dialog(self) -> None:
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "Open robot", self._last_dir(), "Robot files (*.urdf *.xacro *.xml);;All files (*)")
+        if not path:
+            return
+        args = {}
+        if Path(path).suffix.lower() == ".xacro":
+            text, ok = QtWidgets.QInputDialog.getText(
+                self, "Xacro arguments",
+                "Arguments for this Xacro file, as name:=value separated by spaces.\n"
+                "Example for the UR5e:  name:=ur ur_type:=ur5e\n"
+                "Leave empty if the file needs none.",
+                text=str(self.settings.value("xacro_args", "")))
+            if not ok:
+                return
+            self.settings.setValue("xacro_args", text)
+            try:
+                args = parse_xacro_args(text)
+            except RobotLoadError as err:
+                QtWidgets.QMessageBox.warning(self, "Cannot open robot", str(err))
+                return
+        self.load_robot_file(path, args)
+
+    def load_robot_file(self, path: str, args: dict | None = None) -> bool:
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
+        try:
+            model = load_robot(path, args, self._json_setting("package_dirs", []))
+        except RobotLoadError as err:
+            QtWidgets.QApplication.restoreOverrideCursor()
+            QtWidgets.QMessageBox.warning(self, "Cannot open robot", str(err))
+            self.statusBar().showMessage(f"Could not open {Path(path).name}")
+            return False
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+
+        self.robot = model
+        for backend in self.backends.values():
+            backend.set_robot(model)
+        self.viewport.set_robot([(p.link, p.mesh, p.color) for p in model.pieces],
+                                model.link_transforms(), model.bounds_m)
+        self._fill_robot_tree(model)
+        self.joint_panel.set_robot(model)
+        self.moveit_panel.set_robot(model)
+        self._apply_pose()
+        self.setWindowTitle(f"Robot Arm UI - {model.name}")
+        self.tree.setCurrentItem(self.robot_item)
+        self._on_selection()
+        self.settings.setValue("last_dir", str(Path(path).parent))
+        self._remember_recent(path, args or {})
+        errors = sum(i.level == "error" for i in model.issues)
+        warns = sum(i.level == "warning" for i in model.issues)
+        self.statusBar().showMessage(
+            f"Loaded robot '{model.name}': {len(model.links)} links, {len(model.movable_joints)} movable joints, "
+            f"{errors} error(s), {warns} warning(s)")
+        return True
+
+    def _apply_pose(self) -> None:
+        """Move the drawn robot to the slider values and update the tool readout."""
+        if self.robot is None:
+            return
+        transforms = self.robot.link_transforms(self.joint_panel.values())
+        self.viewport.update_robot_pose(transforms)
+        tool = self.joint_panel.tool_link()
+        if tool in transforms:
+            try:
+                pose = self.backend.forward_kinematics(self.joint_panel.values(), tool)
+            except BackendError as err:
+                self.statusBar().showMessage(str(err))
+                return
+            self.viewport.set_tool_frame(pose)
+            self.joint_panel.show_pose(pose, self.robot.base_link)
+
+    def _on_backend_changed(self, name: str) -> None:
+        backend = self.backends.get(name)
+        if backend is None or not backend.available:
+            self.backend_combo.blockSignals(True)
+            self.backend_combo.setCurrentText(self.backend.name)  # stay on the working one
+            self.backend_combo.blockSignals(False)
+            return
+        self.backend = backend
+        self.backend_label.setText(backend.status_text)
+        self._apply_pose()
+
+    def _fill_robot_tree(self, model: RobotModel) -> None:
+        self.robot_item.takeChildren()
+        self.robot_item.setText(0, f"Robot: {model.name}")
+        self.robot_item.setForeground(0, QtGui.QBrush(self.tree.palette().text().color()))
+
+        def group(title: str, expanded: bool) -> QtWidgets.QTreeWidgetItem:
+            g = QtWidgets.QTreeWidgetItem(self.robot_item, [title])
+            g.setExpanded(expanded)
+            return g
+
+        def leaf(parent, text: str, name: str, kind: str) -> None:
+            it = QtWidgets.QTreeWidgetItem(parent, [text])
+            it.setData(0, NAME_ROLE, name)
+            it.setData(0, KIND_ROLE, kind)
+
+        movable = {j.name for j in model.movable_joints}
+        moving = group(f"Movable joints ({len(movable)})", True)
+        for joint in model.joints:
+            if joint.name in movable:
+                leaf(moving, joint.name, joint.name, "joint")
+        fixed = group("Other joints", False)
+        for joint in model.joints:
+            if joint.name not in movable:
+                leaf(fixed, f"{joint.name}  ({joint.type})", joint.name, "joint")
+        links = group(f"Links ({len(model.links)})", False)
+        for link in model.links:
+            leaf(links, link, link, "link")
+        self.robot_item.setExpanded(True)
+
+    def close_robot(self) -> None:
+        self.robot = None
+        for backend in self.backends.values():
+            backend.set_robot(None)
+        self.viewport.clear_robot()
+        self.viewport.set_tool_frame(None)
+        self.joint_panel.clear()
+        self.moveit_panel.set_robot(None)
+        self.viewport.set_view(self.viewport._view)
+        self.robot_item.takeChildren()
+        self.robot_item.setText(0, NO_ROBOT_TEXT)
+        self.robot_item.setForeground(0, QtGui.QBrush(QtGui.QColor("gray")))
+        self.setWindowTitle("Robot Arm UI")
+        self._on_selection()
+
+    def _save_moveit_folders(self, folders: list) -> None:
+        extra = [f for f in folders if f != str(DEFAULT_MOVEIT_FOLDER)]
+        self.settings.setValue("moveit_folders", json.dumps(extra))
+
+    def add_package_folder(self) -> None:
+        folder = QtWidgets.QFileDialog.getExistingDirectory(
+            self, "Choose a folder that CONTAINS ROS packages (for example /opt/ros/jazzy/share)", self._last_dir())
+        if folder:
+            dirs = self._json_setting("package_dirs", [])
+            if folder not in dirs:
+                dirs.append(folder)
+            self.settings.setValue("package_dirs", json.dumps(dirs))
+            self.statusBar().showMessage(f"Package folder added: {folder}. Open the robot again.")
+
+    def _remember_recent(self, path: str, args: dict) -> None:
+        recent = [r for r in self._json_setting("recent_robots", []) if r.get("path") != path]
+        recent.insert(0, {"path": path, "args": args})
+        self.settings.setValue("recent_robots", json.dumps(recent[:MAX_RECENT]))
+        self._refresh_recent_menu()
+
+    def _refresh_recent_menu(self) -> None:
+        self.recent_menu.clear()
+        recent = self._json_setting("recent_robots", [])
+        for entry in recent:
+            label = Path(entry["path"]).name
+            if entry.get("args"):
+                label += "  (" + " ".join(f"{k}:={v}" for k, v in entry["args"].items()) + ")"
+            a = self.recent_menu.addAction(label)
+            a.triggered.connect(lambda _=False, e=entry: self.load_robot_file(e["path"], e.get("args")))
+        self.recent_menu.setEnabled(bool(recent))
+
+    # ---- meshes (objects) ---------------------------------------------------
+    def open_dialog(self) -> None:
+        paths, _ = QtWidgets.QFileDialog.getOpenFileNames(
+            self, "Open mesh", self._last_dir(), "Meshes (*.stl *.STL *.obj *.OBJ);;All files (*)")
+        for path in paths:
+            self.load_mesh_file(path)
+
+    def load_mesh_file(self, path: str, units: str | None = None) -> bool:
+        units = units or self.units.currentText()
+        try:
+            mesh, report = load_mesh(path, units)
+        except MeshLoadError as err:
+            QtWidgets.QMessageBox.warning(self, "Cannot open mesh", str(err))
+            self.statusBar().showMessage(f"Could not open {Path(path).name}")
+            return False
+
+        name = self._unique_name(report.name)
+        report.name = name
+        color = COLORS[len(self.reports) % len(COLORS)]
+        self.viewport.add_object(name, polydata_from_trimesh(mesh), color)
+        self.reports[name] = report
+        item = QtWidgets.QTreeWidgetItem(self.objects_item, [name])
+        item.setData(0, NAME_ROLE, name)
+        item.setData(0, KIND_ROLE, "object")
+        self.tree.setCurrentItem(item)
+        self.settings.setValue("last_dir", str(Path(path).parent))
+        size = report.size_m
+        self.statusBar().showMessage(
+            f"Loaded {name}: {report.triangles} triangles, "
+            f"{size[0]:.4f} x {size[1]:.4f} x {size[2]:.4f} m")
+
+        if report.suggest_units:
+            other = report.suggest_units
+            answer = QtWidgets.QMessageBox.question(
+                self, "Check the units", f"{report.unit_message}\n\nLoad it again as {other}?")
+            if answer == QtWidgets.QMessageBox.StandardButton.Yes:
+                self.remove_object(name)
+                self.units.setCurrentText(other)
+                return self.load_mesh_file(path, other)
+        return True
+
+    def _unique_name(self, base: str) -> str:
+        name, n = base, 2
+        while name in self.reports:
+            name, n = f"{base}_{n}", n + 1
+        return name
+
+    def remove_selected(self) -> None:
+        item = self.tree.currentItem()
+        if item is not None and item.parent() is self.objects_item:
+            self.remove_object(item.data(0, NAME_ROLE))
+
+    def remove_object(self, name: str) -> None:
+        self.viewport.remove_object(name)
+        self.reports.pop(name, None)
+        for i in range(self.objects_item.childCount()):
+            if self.objects_item.child(i).data(0, NAME_ROLE) == name:
+                self.objects_item.takeChild(i)
+                break
+        self._on_selection()
+
+    def clear_objects(self) -> None:
+        for name in list(self.reports):
+            self.remove_object(name)
+
+    # ---- details panel ------------------------------------------------------
+    def _on_selection(self) -> None:
+        item = self.tree.currentItem()
+        kind = item.data(0, KIND_ROLE) if item is not None else None
+        name = item.data(0, NAME_ROLE) if item is not None else None
+        text = HINT_TEXT
+        if item is self.robot_item and self.robot is not None:
+            text = self.robot.summary_text()
+        elif kind == "object" and name in self.reports:
+            text = self.reports[name].text()
+        elif kind == "joint" and self.robot is not None:
+            joint = next((j for j in self.robot.joints if j.name == name), None)
+            text = joint.text() if joint else HINT_TEXT
+        elif kind == "link" and self.robot is not None:
+            n = sum(1 for p in self.robot.pieces if p.link == name)
+            text = f"Link:      {name}\nShapes:    {n} drawn"
+        self.props.setPlainText(text)
+
+    # ---- drag and drop, closing ---------------------------------------------
+    def dragEnterEvent(self, event: QtGui.QDragEnterEvent) -> None:
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event: QtGui.QDropEvent) -> None:
+        for url in event.mimeData().urls():
+            path = url.toLocalFile()
+            suffix = Path(path).suffix.lower()
+            if suffix in SUPPORTED:
+                self.load_mesh_file(path)
+            elif suffix in ROBOT_SUFFIXES:
+                if suffix == ".xacro":
+                    self.open_robot_dialog_for(path)
+                else:
+                    self.load_robot_file(path)
+
+    def open_robot_dialog_for(self, path: str) -> None:
+        text, ok = QtWidgets.QInputDialog.getText(
+            self, "Xacro arguments", "Arguments as name:=value (leave empty if none):",
+            text=str(self.settings.value("xacro_args", "")))
+        if ok:
+            self.settings.setValue("xacro_args", text)
+            try:
+                self.load_robot_file(path, parse_xacro_args(text))
+            except RobotLoadError as err:
+                QtWidgets.QMessageBox.warning(self, "Cannot open robot", str(err))
+
+    def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        self.settings.setValue("geometry", self.saveGeometry())
+        self.moveit_panel.shutdown()        # never leave RViz / move_group running behind a closed window
+        self.viewport.close()
+        super().closeEvent(event)

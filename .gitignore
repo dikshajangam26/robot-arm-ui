@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+ros_ws/build/
+ros_ws/install/
+ros_ws/log/
+step*_files.sh
+add_*.sh
+fix_*.sh
