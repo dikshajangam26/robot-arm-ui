@@ -12,6 +12,7 @@ from core.model.mesh_io import SUPPORTED, MeshLoadError, MeshReport, load_mesh
 from core.model.robot_loader import (ROBOT_SUFFIXES, RobotLoadError, RobotModel, load_robot,
                                      parse_xacro_args)
 from ui.joint_panel import JointPanel
+from ui.teleop_panel import TeleopPanel
 from core.ros.joint_state_link import LinkError
 from ui.moveit_panel import READY, MoveItPanel
 from ui.ros_link import RosLinkController
@@ -85,6 +86,17 @@ class MainWindow(QtWidgets.QMainWindow):
         self.addDockWidget(QtCore.Qt.DockWidgetArea.RightDockWidgetArea, joints_dock)
         self.splitDockWidget(props_dock, joints_dock, QtCore.Qt.Orientation.Vertical)
         folders = [str(DEFAULT_MOVEIT_FOLDER)] + [f for f in self._json_setting("moveit_folders", []) if f != str(DEFAULT_MOVEIT_FOLDER)]
+        self.teleop_panel = TeleopPanel(self.joint_panel.values, self.joint_panel.tool_link, lambda: self.backend)
+        self.teleop_panel.jointsRequested.connect(self.joint_panel.set_values)
+        self.teleop_panel.homeRequested.connect(self.joint_panel.reset)
+        self.teleop_panel.selectedJointChanged.connect(self.joint_panel.highlight)
+        teleop_dock = QtWidgets.QDockWidget("Keyboard teleop", self)
+        teleop_dock.setObjectName("teleopDock")
+        teleop_dock.setWidget(self.teleop_panel)
+        self.teleop_dock = teleop_dock
+        self.addDockWidget(QtCore.Qt.DockWidgetArea.RightDockWidgetArea, teleop_dock)
+        self.tabifyDockWidget(props_dock, teleop_dock)
+        teleop_dock.raise_()
         self.moveit_panel = MoveItPanel(folders, str(self.settings.value("moveit_package", "") or ""))
         self.moveit_panel.foldersChanged.connect(self._save_moveit_folders)
         self.moveit_panel.packageChanged.connect(lambda path: self.settings.setValue("moveit_package", path))
@@ -150,6 +162,7 @@ class MainWindow(QtWidgets.QMainWindow):
         view_menu.addActions([self.grid_act, self.axes_act])
         view_menu.addSeparator()
         view_menu.addAction(self.moveit_dock.toggleViewAction())
+        view_menu.addAction(self.teleop_dock.toggleViewAction())
         robot_menu = self.menuBar().addMenu("&Robot")
         robot_menu.addAction(self.follow_act)
         self._refresh_recent_menu()
@@ -237,6 +250,7 @@ class MainWindow(QtWidgets.QMainWindow):
                                 model.link_transforms(), model.bounds_m)
         self._fill_robot_tree(model)
         self.joint_panel.set_robot(model)
+        self.teleop_panel.set_robot(model)
         self.moveit_panel.set_robot(model)
         self._apply_pose()
         self.setWindowTitle(f"Robot Arm UI - {model.name}")
@@ -289,10 +303,12 @@ class MainWindow(QtWidgets.QMainWindow):
             self.statusBar().showMessage(str(err), 15000)
             return
         self.joint_panel.set_following(True)
+        self.teleop_panel.set_following(True)
 
     def stop_following(self) -> None:
         self.link.stop()
         self.joint_panel.set_following(False)
+        self.teleop_panel.set_following(False)
         self._set_follow_checked(False)
 
     def _on_link_joints(self, values: dict) -> None:
@@ -356,6 +372,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.viewport.clear_robot()
         self.viewport.set_tool_frame(None)
         self.joint_panel.clear()
+        self.teleop_panel.set_robot(None)
         self.moveit_panel.set_robot(None)
         self.viewport.set_view(self.viewport._view)
         self.robot_item.takeChildren()

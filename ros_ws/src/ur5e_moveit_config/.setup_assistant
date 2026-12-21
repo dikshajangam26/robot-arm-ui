@@ -1,7 +1,7 @@
 moveit_setup_assistant_config:
   urdf:
-    package: ""
-    relative_path: /home/diksha_jangam/robo_arm_ui/ros_ws/ur5e.urdf
+    package: ur5e_moveit_config
+    relative_path: config/ur5e.urdf
   srdf:
     relative_path: config/ur.srdf
   package_settings:

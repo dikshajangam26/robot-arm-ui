@@ -135,6 +135,11 @@ class JointPanel(QtWidgets.QWidget):
             self._write(name, min(max(0.0, r["lo"]), r["hi"]))
         self.valuesChanged.emit()
 
+    def highlight(self, name: str) -> None:
+        """Show which joint the keyboard teleop is moving (bold, orange). An empty name clears it."""
+        for joint_name, r in self._rows.items():
+            r["label"].setStyleSheet("font-weight: bold; color: #ff9f1c;" if joint_name == name else "")
+
     def tool_link(self) -> str:
         return self.tool_combo.currentText()
 

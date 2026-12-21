@@ -3,7 +3,7 @@
     <xacro:arg name="initial_positions_file" default="initial_positions.yaml" />
 
     <!-- Import ur urdf file -->
-    <xacro:include filename="/home/diksha_jangam/robo_arm_ui/ros_ws/ur5e.urdf" />
+    <xacro:include filename="ur5e.urdf" />
 
     <!-- Import control_xacro -->
     <xacro:include filename="ur.ros2_control.xacro" />
