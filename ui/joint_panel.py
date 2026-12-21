@@ -19,6 +19,7 @@ class JointPanel(QtWidgets.QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._rows: dict[str, dict] = {}  # joint name -> {joint, slider, spin, lo, hi, angular}
+        self.following = False            # True while the arm follows a running robot (sliders are read-only)
 
         self.rows_widget = QtWidgets.QWidget()
         self.grid = QtWidgets.QGridLayout(self.rows_widget)
@@ -59,6 +60,8 @@ class JointPanel(QtWidgets.QWidget):
         self.tool_combo.clear()
         self.tool_combo.blockSignals(False)
         self.pose_label.setText(NO_ROBOT_TEXT)
+        self.following = False
+        self.zero_button.setEnabled(True)
         self.setEnabled(False)
 
     def set_robot(self, model) -> None:
@@ -109,6 +112,23 @@ class JointPanel(QtWidgets.QWidget):
         """Set one joint (radians or metres); values outside the limits are held at the limit."""
         self._write(name, value)
         self.valuesChanged.emit()
+
+    def set_values(self, values: dict[str, float]) -> None:
+        """Set several joints at once (radians or metres). Unknown names are ignored. Emits one change."""
+        known = [n for n in values if n in self._rows]
+        if not known:
+            return
+        for name in known:
+            self._write(name, values[name])
+        self.valuesChanged.emit()
+
+    def set_following(self, on: bool) -> None:
+        """While following a real or simulated robot the sliders only show its angles; they cannot be dragged."""
+        self.following = on
+        for r in self._rows.values():
+            r["slider"].setEnabled(not on)
+            r["spin"].setEnabled(not on)
+        self.zero_button.setEnabled(not on)
 
     def reset(self) -> None:
         for name, r in self._rows.items():

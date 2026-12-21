@@ -12,7 +12,9 @@ from core.model.mesh_io import SUPPORTED, MeshLoadError, MeshReport, load_mesh
 from core.model.robot_loader import (ROBOT_SUFFIXES, RobotLoadError, RobotModel, load_robot,
                                      parse_xacro_args)
 from ui.joint_panel import JointPanel
-from ui.moveit_panel import MoveItPanel
+from core.ros.joint_state_link import LinkError
+from ui.moveit_panel import READY, MoveItPanel
+from ui.ros_link import RosLinkController
 from ui.viewport import VIEWS, Viewport, polydata_from_trimesh
 
 COLORS = ["#4c9be8", "#e8a24c", "#6fcf97", "#bb6bd9", "#eb5757"]
@@ -26,7 +28,7 @@ DEFAULT_MOVEIT_FOLDER = PROJECT_ROOT / "ros_ws" / "src"   # where the MoveIt Set
 
 
 class MainWindow(QtWidgets.QMainWindow):
-    def __init__(self):
+    def __init__(self, source_factory=None):
         super().__init__()
         self.setWindowTitle("Robot Arm UI")
         self.resize(1280, 800)
@@ -35,11 +37,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.robot: RobotModel | None = None
         self.backends = {b.name: b for b in (LocalBackend(), MoveItBackend())}
         self.backend = self.backends["Local"]
+        self.link = RosLinkController(*([source_factory] if source_factory else []), parent=self)
+        self.link.jointsReceived.connect(self._on_link_joints)
+        self.link.statusChanged.connect(self._on_link_status)
 
         self.viewport = Viewport(self)
         self.setCentralWidget(self.viewport)
         self._make_docks()
         self._make_actions()
+        self._make_follow_action()
         self._make_menus_and_toolbar()
         self.statusBar().showMessage("Ready. Use File > Open robot... or File > Open mesh..., or drop a file here.")
         self.setAcceptDrops(True)
@@ -82,6 +88,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.moveit_panel = MoveItPanel(folders, str(self.settings.value("moveit_package", "") or ""))
         self.moveit_panel.foldersChanged.connect(self._save_moveit_folders)
         self.moveit_panel.packageChanged.connect(lambda path: self.settings.setValue("moveit_package", path))
+        self.moveit_panel.stateChanged.connect(self._on_moveit_state)
         self.moveit_dock = QtWidgets.QDockWidget("MoveIt", self)
         self.moveit_dock.setObjectName("moveitDock")
         self.moveit_dock.setWidget(self.moveit_panel)
@@ -120,6 +127,13 @@ class MainWindow(QtWidgets.QMainWindow):
             a.triggered.connect(lambda _=False, n=name: self.viewport.set_view(n))
             self.view_acts.append(a)
 
+    def _make_follow_action(self) -> None:
+        self.follow_act = QtGui.QAction("Follow robot (/joint_states)", self)
+        self.follow_act.setCheckable(True)
+        self.follow_act.setToolTip("Make the 3D arm copy the joint angles of the running MoveIt / robot. "
+                                   "The sliders then only show the angles.")
+        self.follow_act.toggled.connect(self._on_follow_toggled)
+
     def _make_menus_and_toolbar(self) -> None:
         file_menu = self.menuBar().addMenu("&File")
         file_menu.addAction(self.open_robot_act)
@@ -136,6 +150,8 @@ class MainWindow(QtWidgets.QMainWindow):
         view_menu.addActions([self.grid_act, self.axes_act])
         view_menu.addSeparator()
         view_menu.addAction(self.moveit_dock.toggleViewAction())
+        robot_menu = self.menuBar().addMenu("&Robot")
+        robot_menu.addAction(self.follow_act)
         self._refresh_recent_menu()
 
         bar = self.addToolBar("Main")
@@ -150,6 +166,8 @@ class MainWindow(QtWidgets.QMainWindow):
         bar.addSeparator()
         bar.addActions(self.view_acts)
         bar.addSeparator()
+        bar.addAction(self.follow_act)
+        bar.addSeparator()
         bar.addWidget(QtWidgets.QLabel(" Backend: "))
         self.backend_combo = QtWidgets.QComboBox()
         for i, backend in enumerate(self.backends.values()):
@@ -162,6 +180,8 @@ class MainWindow(QtWidgets.QMainWindow):
         bar.addWidget(self.backend_combo)
         self.backend_label = QtWidgets.QLabel(self.backend.status_text)
         self.statusBar().addPermanentWidget(self.backend_label)
+        self.link_label = QtWidgets.QLabel("")
+        self.statusBar().addPermanentWidget(self.link_label)
 
     # ---- settings helpers ----------------------------------------------
     def _json_setting(self, key: str, default):
@@ -209,6 +229,7 @@ class MainWindow(QtWidgets.QMainWindow):
         finally:
             QtWidgets.QApplication.restoreOverrideCursor()
 
+        self.stop_following()
         self.robot = model
         for backend in self.backends.values():
             backend.set_robot(model)
@@ -245,6 +266,47 @@ class MainWindow(QtWidgets.QMainWindow):
                 return
             self.viewport.set_tool_frame(pose)
             self.joint_panel.show_pose(pose, self.robot.base_link)
+
+    # ---- following the running robot (ROS link) ---------------------------
+    def _set_follow_checked(self, on: bool) -> None:
+        self.follow_act.blockSignals(True)
+        self.follow_act.setChecked(on)
+        self.follow_act.blockSignals(False)
+
+    def _on_follow_toggled(self, on: bool) -> None:
+        if not on:
+            self.stop_following()
+            return
+        if self.robot is None:
+            self._set_follow_checked(False)
+            self.statusBar().showMessage("Open a robot first, then switch on Follow robot.", 8000)
+            return
+        try:
+            self.link.start([j.name for j in self.robot.movable_joints])
+        except LinkError as err:
+            self._set_follow_checked(False)
+            self.link_label.setText("ROS link: unavailable")
+            self.statusBar().showMessage(str(err), 15000)
+            return
+        self.joint_panel.set_following(True)
+
+    def stop_following(self) -> None:
+        self.link.stop()
+        self.joint_panel.set_following(False)
+        self._set_follow_checked(False)
+
+    def _on_link_joints(self, values: dict) -> None:
+        self.joint_panel.set_values(values)
+
+    def _on_link_status(self, state: str, text: str) -> None:
+        self.link_label.setText(f"ROS link: {text}" if text else "")
+        colour = {"live": "#2e9d4f", "stale": "#d9534f", "waiting": "#c79100"}.get(state, "")
+        self.link_label.setStyleSheet(f"color: {colour};" if colour else "")
+
+    def _on_moveit_state(self, state: str) -> None:
+        """When MoveIt we started is ready, the arm starts following it (the person can switch it off)."""
+        if state == READY and self.robot is not None and not self.follow_act.isChecked():
+            self.follow_act.setChecked(True)
 
     def _on_backend_changed(self, name: str) -> None:
         backend = self.backends.get(name)
@@ -287,6 +349,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.robot_item.setExpanded(True)
 
     def close_robot(self) -> None:
+        self.stop_following()
         self.robot = None
         for backend in self.backends.values():
             backend.set_robot(None)
@@ -445,6 +508,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
         self.settings.setValue("geometry", self.saveGeometry())
+        self.link.stop()
         self.moveit_panel.shutdown()        # never leave RViz / move_group running behind a closed window
         self.viewport.close()
         super().closeEvent(event)

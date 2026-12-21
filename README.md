@@ -2,10 +2,10 @@
 
 A desktop application for loading a 6-DOF robot arm, moving its joints in 3D, reading the tool pose, and managing the robot's MoveIt 2 setup. It is built for ROS 2 Jazzy on Ubuntu 24.04 (WSL2 works).
 
-The app works **on its own, without ROS**, using built-in maths (the *Local* backend). When ROS 2 and MoveIt 2 are installed, it can also start and stop MoveIt from inside the app. Live connection to MoveIt (the arm following the robot, planning, execution) is the next stage and is not built yet.
+The app works **on its own, without ROS**, using built-in maths (the *Local* backend). When ROS 2 and MoveIt 2 are installed, it can also start and stop MoveIt from inside the app. The arm can **follow a running MoveIt** (it copies the robot's `/joint_states`). Planning and execution through MoveIt are the next stages and are not built yet.
 
 ![status](https://img.shields.io/badge/status-work%20in%20progress-orange)
-![tests](https://img.shields.io/badge/tests-90%20passing-brightgreen)
+![tests](https://img.shields.io/badge/tests-97%20passing-brightgreen)
 
 ![Robot Arm UI with the UR5e loaded and the MoveIt panel running](docs/images/app-screenshot.png)
 
@@ -19,6 +19,7 @@ The app works **on its own, without ROS**, using built-in maths (the *Local* bac
 | **Joint sliders and tool pose** | One slider and number box per movable joint, held inside the limits from the robot file. Shows the tool pose (position, roll/pitch/yaw, quaternion) in the base frame, with a choice of tool frame and a warning near gimbal lock. Zero pose button. |
 | **Backend interface** | One interface for pose, inverse kinematics and planning. *Local* works now: forward kinematics, a damped-least-squares IK solver, and a smooth joint-to-joint planner that respects speed limits. *MoveIt* is a placeholder until the ROS link is built. |
 | **MoveIt panel** | Finds MoveIt config packages in `ros_ws/src` and checks them against the loaded robot (see below). Start and Stop MoveIt from the app, with a live colour-coded log and hints for known errors. |
+| **Follow robot** | *Follow robot (/joint_states)* in the toolbar makes the 3D arm copy the joint angles of the running MoveIt (or any robot publishing `/joint_states`). It switches on by itself when MoveIt started from the app is ready. The sliders then only show the angles. The status bar shows *ROS link: Live, 50 Hz*, *Waiting...* or *No joint data for 3 s*. Needs ROS 2 loaded in the terminal the app is started from. |
 | **Own MoveIt config** | `ros_ws/src/ur5e_moveit_config`, made with the MoveIt Setup Assistant for the UR5e. It plans and executes on a simulated robot (`ros2 launch ur5e_moveit_config demo.launch.py`). It is the template for the lab robot. |
 
 ### What the MoveIt readiness checks look for
@@ -38,8 +39,8 @@ ROS 2 and MoveIt installed, the config package built, config files edited after 
 | 7 | Backend interface (Local now, MoveIt later) | done |
 | 8 | MoveIt config with the Setup Assistant | done |
 | 9 | File manager knows MoveIt (checks, Start/Stop, log) | done |
-| 10 | ROS link: the arm follows `/joint_states` | next |
-| 11 | Forward/inverse kinematics through MoveIt services | planned |
+| 10 | ROS link: the arm follows `/joint_states` | done (tested with a fake ROS; check once on the real one, see below) |
+| 11 | Forward/inverse kinematics through MoveIt services | next |
 | 12 | Plan and preview a movement (no execution) | planned |
 | 13 | Cartesian path through waypoints | planned |
 | 14 | Execute on the simulated controller with status and Stop | planned |
@@ -96,13 +97,22 @@ Then: **File > Open robot...** and choose the UR5e from ROS: `/opt/ros/jazzy/sha
 
 In the MoveIt panel at the bottom, the checklist should show your package and all ticks. **Start MoveIt** opens RViz with a simulated arm; drag the orange ball and press *Plan & Execute*.
 
+## Try the ROS link
+
+1. Open a new terminal (ROS must be loaded: `source /opt/ros/jazzy/setup.bash`, which `~/.bashrc` should do) and start the app: `python -m ui`.
+2. Open the UR5e (see Run above). In the MoveIt panel press **Start MoveIt**. When it says *Running - ready to plan*, the toolbar button *Follow robot (/joint_states)* switches on and the status bar shows *ROS link: Live*.
+3. In RViz drag the orange ball and press *Plan & Execute*. The arm in this app moves the same way.
+4. If the status says *Waiting for /joint_states*, check in another terminal: `ros2 topic hz /joint_states`. If that prints nothing, MoveIt is not publishing yet.
+
+The link uses its own ROS connection (a separate node called `robot_arm_ui_joint_states`) and only listens; it never sends anything to the robot.
+
 ## Tests
 
 ```bash
 python -m pytest -q
 ```
 
-90 tests. Six extra ones run only when the UR robot files (`ros-jazzy-ur-description`) are installed, and compare our kinematics against Universal Robots' published numbers. The tests include real-process checks of Start/Stop and a check that no ROS program is left running afterwards.
+97 tests. Six extra ones run only when the UR robot files (`ros-jazzy-ur-description`) are installed, and compare our kinematics against Universal Robots' published numbers. The tests include real-process checks of Start/Stop and a check that no ROS program is left running afterwards.
 
 ## Project layout
 
@@ -111,8 +121,9 @@ core/
   model/        robot and mesh loading, pose maths
   kinematics/   Jacobian and inverse kinematics (Local backend)
   backend/      the interface, Local backend, MoveIt placeholder
+  ros/          reads /joint_states from ROS 2 (rclpy) and works out the link status; no Qt
   moveit/       readiness checks, config finder, launch command, log hints (no Qt, no ROS needed)
-ui/             main window, 3D viewport, joint panel, MoveIt panel
+ui/             main window, 3D viewport, joint panel, MoveIt panel, ROS link controller
 tools/          helper scripts (test mesh generator)
 tests/          automated tests
 ros_ws/src/     MoveIt config package(s)
@@ -124,7 +135,8 @@ Conventions: Z up, metres, radians, quaternions as x, y, z, w; roll/pitch/yaw fo
 ## Known limits
 
 - The Local planner and IK are simple first versions. The Local planner does **not** check for collisions.
-- The app does not yet connect to a running MoveIt, so its 3D robot does not follow RViz. That is Step 10.
+- The ROS link only reads joint angles. It was tested against a fake ROS (no ROS in the test machine); do the check in *Try the ROS link* once on the real one. Planning and executing through MoveIt come in Steps 11 to 14.
+- If the robot file has joints the topic does not publish, those joints keep their last value and the status says so.
 - Windows and macOS without WSL: the viewer and Local backend should run, but MoveIt features are disabled. Only Ubuntu 24.04 (including WSL2) has been tested.
 - In WSL the controllers print harmless timing warnings; the app hides them by default.
 
