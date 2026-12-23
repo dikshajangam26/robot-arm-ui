@@ -162,6 +162,17 @@ def group_joint_names(srdf: Srdf, group: str, model, _seen=None) -> set[str]:
 
 
 # ---- the checks ------------------------------------------------------------------------------------
+def best_group(srdf: Srdf, model) -> str | None:
+    """The planning group that moves the most of this robot's joints (the first one if there is a tie)."""
+    movable = {j.name for j in model.movable_joints}
+    best, best_count = None, 0
+    for name in srdf.groups:
+        count = len(group_joint_names(srdf, name, model) & movable)
+        if count > best_count:
+            best, best_count = name, count
+    return best
+
+
 def _load_yaml(path: Path):
     """(data, problem). data is None when the file is missing, unreadable or PyYAML is not installed."""
     if yaml is None:

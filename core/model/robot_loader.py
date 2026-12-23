@@ -1,7 +1,9 @@
 """Load a robot description (URDF / XML / Xacro), find its meshes and check it in plain words."""
 from __future__ import annotations
 
+import contextlib
 import io
+import os
 import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -179,9 +181,21 @@ class RobotModel:
         return "\n".join(lines)
 
 
+@contextlib.contextmanager
+def _working_in(folder: Path):
+    """Xacro finds files named like  filename="other.xacro"  relative to the folder it is working in.
+    The app can be started from anywhere, so step into the robot file's own folder while it expands."""
+    before = os.getcwd()
+    os.chdir(folder)
+    try:
+        yield
+    finally:
+        os.chdir(before)
+
+
 def load_robot(path: str, xacro_args: dict | None = None, package_dirs: list[str] | None = None) -> RobotModel:
     """Read a URDF, XML or Xacro file, find its meshes and run the checks."""
-    p = Path(path)
+    p = Path(path).resolve() if Path(path).is_file() else Path(path)
     xacro_args = dict(xacro_args or {})
     if not p.is_file():
         raise RobotLoadError(f"The file was not found:\n{p}")
@@ -194,8 +208,9 @@ def load_robot(path: str, xacro_args: dict | None = None, package_dirs: list[str
         if Path(folder).is_dir():
             packages.look_in([folder])
     try:
-        doc = XacroDoc.from_file(str(p), subargs=dict(xacro_args))  # copy: xacrodoc adds defaults to it
-        xml = doc.to_urdf_string()
+        with _working_in(p.parent):
+            doc = XacroDoc.from_file(str(p), subargs=dict(xacro_args))  # copy: xacrodoc adds defaults to it
+            xml = doc.to_urdf_string()
     except Exception as err:
         text = str(err)
         if "Package not found" in text:

@@ -13,8 +13,10 @@ from core.model.robot_loader import (ROBOT_SUFFIXES, RobotLoadError, RobotModel,
                                      parse_xacro_args)
 from ui.joint_panel import JointPanel
 from ui.teleop_panel import TeleopPanel
+from core.moveit.config_package import best_group, parse_srdf
 from core.ros.joint_state_link import LinkError
-from ui.moveit_panel import READY, MoveItPanel
+from core.ros.moveit_services import RclpyMoveItServices
+from ui.moveit_panel import CRASHED, READY, STOPPED, STOPPING, MoveItPanel
 from ui.ros_link import RosLinkController
 from ui.viewport import VIEWS, Viewport, polydata_from_trimesh
 
@@ -29,15 +31,19 @@ DEFAULT_MOVEIT_FOLDER = PROJECT_ROOT / "ros_ws" / "src"   # where the MoveIt Set
 
 
 class MainWindow(QtWidgets.QMainWindow):
-    def __init__(self, source_factory=None):
+    def __init__(self, source_factory=None, services_factory=None):
         super().__init__()
         self.setWindowTitle("Robot Arm UI")
         self.resize(1280, 800)
         self.settings = QtCore.QSettings("Spaceborn", "RobotArmUI")
         self.reports: dict[str, MeshReport] = {}
         self.robot: RobotModel | None = None
-        self.backends = {b.name: b for b in (LocalBackend(), MoveItBackend())}
+        self.backends = {b.name: b for b in (LocalBackend(), MoveItBackend(services_factory or RclpyMoveItServices))}
         self.backend = self.backends["Local"]
+        self._backend_poll = QtCore.QTimer(self)      # waits for MoveIt's kinematics services after it starts
+        self._backend_poll.setInterval(500)
+        self._backend_poll.timeout.connect(self._poll_moveit_backend)
+        self._poll_tries = 0
         self.link = RosLinkController(*([source_factory] if source_factory else []), parent=self)
         self.link.jointsReceived.connect(self._on_link_joints)
         self.link.statusChanged.connect(self._on_link_status)
@@ -246,6 +252,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.robot = model
         for backend in self.backends.values():
             backend.set_robot(model)
+        self._update_moveit_group()
         self.viewport.set_robot([(p.link, p.mesh, p.color) for p in model.pieces],
                                 model.link_transforms(), model.bounds_m)
         self._fill_robot_tree(model)
@@ -323,6 +330,72 @@ class MainWindow(QtWidgets.QMainWindow):
         """When MoveIt we started is ready, the arm starts following it (the person can switch it off)."""
         if state == READY and self.robot is not None and not self.follow_act.isChecked():
             self.follow_act.setChecked(True)
+        if state == READY:
+            self._connect_moveit_backend()
+        elif state in (STOPPING, STOPPED, CRASHED):
+            self._disconnect_moveit_backend()
+
+    # ---- MoveIt kinematics (the MoveIt backend) ------------------------------------
+    @property
+    def moveit_backend(self) -> MoveItBackend:
+        return self.backends["MoveIt"]
+
+    def _connect_moveit_backend(self) -> None:
+        """MoveIt is up: open our connection to it and wait until it answers the kinematics services."""
+        try:
+            self.moveit_backend.connect()
+        except LinkError as err:
+            self.statusBar().showMessage(str(err), 15000)
+            return
+        self._update_moveit_group()
+        self._poll_tries = 0
+        self._backend_poll.start()
+        self._poll_moveit_backend()
+
+    def _poll_moveit_backend(self) -> None:
+        self._poll_tries += 1
+        if self.moveit_backend.available:
+            self._backend_poll.stop()
+            self._refresh_backend_combo()
+            self.statusBar().showMessage("MoveIt kinematics are ready: choose Backend > MoveIt to use them.", 10000)
+        elif self._poll_tries >= 40:            # about 20 seconds
+            self._backend_poll.stop()
+            self._refresh_backend_combo()
+            self.statusBar().showMessage("MoveIt started, but its kinematics services (/compute_fk, /compute_ik) "
+                                         "did not appear.", 15000)
+
+    def _disconnect_moveit_backend(self) -> None:
+        self._backend_poll.stop()
+        if self.backend is self.moveit_backend:         # fall back to the one that always works
+            self.backend = self.backends["Local"]
+            self.backend_combo.blockSignals(True)
+            self.backend_combo.setCurrentText(self.backend.name)
+            self.backend_combo.blockSignals(False)
+            self.backend_label.setText(self.backend.status_text)
+            self.statusBar().showMessage("MoveIt stopped, so the app is using the Local backend again.", 8000)
+            self._apply_pose()
+        self.moveit_backend.disconnect()
+        self._refresh_backend_combo()
+
+    def _update_moveit_group(self) -> None:
+        """Tell the MoveIt backend which planning group moves the loaded robot (read from the config's .srdf)."""
+        backend = self.moveit_backend
+        if backend.services is None or self.robot is None:
+            return
+        backend.group = None
+        package = self.moveit_panel.selected_package()
+        try:
+            if package is not None and package.srdf_files:
+                backend.group = best_group(parse_srdf(package.srdf_files[0]), self.robot)
+        except Exception:
+            backend.group = None
+        self._refresh_backend_combo()
+
+    def _refresh_backend_combo(self) -> None:
+        for i, backend in enumerate(self.backends.values()):
+            self.backend_combo.model().item(i).setEnabled(backend.available)
+            self.backend_combo.setItemData(i, backend.status_text, QtCore.Qt.ItemDataRole.ToolTipRole)
+        self.backend_label.setText(self.backend.status_text)
 
     def _on_backend_changed(self, name: str) -> None:
         backend = self.backends.get(name)
@@ -526,6 +599,8 @@ class MainWindow(QtWidgets.QMainWindow):
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
         self.settings.setValue("geometry", self.saveGeometry())
         self.link.stop()
+        self._backend_poll.stop()
+        self.moveit_backend.disconnect()
         self.moveit_panel.shutdown()        # never leave RViz / move_group running behind a closed window
         self.viewport.close()
         super().closeEvent(event)

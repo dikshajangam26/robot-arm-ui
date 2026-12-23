@@ -177,3 +177,19 @@ def test_ur5e_kinematics_match_the_manufacturers_dh_numbers():
             expected = expected @ dh(q[i], d[i], a[i], alpha[i])
         got = model.link_transforms(dict(zip(names, q)))["tool0"]
         assert got == pytest.approx(turn_z_180 @ expected, abs=1e-6)
+
+
+def test_xacro_with_a_relative_include_loads_from_any_folder(tmp_path, monkeypatch):
+    """Setup-Assistant style files say  <xacro:include filename="other.urdf"/>  with no folder."""
+    robot = tmp_path / "robot"
+    robot.mkdir()
+    (robot / "body.urdf").write_text(TWO_LINK)
+    main = robot / "main.urdf.xacro"
+    main.write_text('<?xml version="1.0"?><robot xmlns:xacro="http://www.ros.org/wiki/xacro" name="two_link">'
+                    '<xacro:include filename="body.urdf"/></robot>')
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)                      # the app was started from some other folder
+    model = load_robot(str(main))
+    assert [j.name for j in model.movable_joints] == ["j1"]
+    assert Path.cwd() == elsewhere                    # and we left the folder as we found it

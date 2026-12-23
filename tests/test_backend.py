@@ -70,12 +70,12 @@ def test_both_backends_follow_the_same_interface():
         RobotBackend()  # the interface itself cannot be used directly
 
 
-def test_moveit_placeholder_is_honest():
+def test_moveit_backend_is_honest_before_it_is_connected():
     b = MoveItBackend()
     assert not b.available and "not connected" in b.status_text
     with pytest.raises(BackendError, match="not connected"):
         b.forward_kinematics({}, "tool0")
-    with pytest.raises(BackendError, match="not connected"):
+    with pytest.raises(BackendError, match="later step"):
         b.plan_to_joints({}, {})
 
 

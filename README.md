@@ -2,10 +2,10 @@
 
 A desktop application for loading a 6-DOF robot arm, moving its joints in 3D, reading the tool pose, and managing the robot's MoveIt 2 setup. It is built for ROS 2 Jazzy on Ubuntu 24.04 (WSL2 works).
 
-The app works **on its own, without ROS**, using built-in maths (the *Local* backend). When ROS 2 and MoveIt 2 are installed, it can also start and stop MoveIt from inside the app. The arm can **follow a running MoveIt** (it copies the robot's `/joint_states`). Planning and execution through MoveIt are the next stages and are not built yet.
+The app works **on its own, without ROS**, using built-in maths (the *Local* backend). When ROS 2 and MoveIt 2 are installed, it can also start and stop MoveIt from inside the app. The arm can **follow a running MoveIt** (it copies the robot's `/joint_states`). MoveIt can also answer the forward and inverse kinematics (backend *MoveIt*). Planning and execution through MoveIt are the next stages and are not built yet.
 
 ![status](https://img.shields.io/badge/status-work%20in%20progress-orange)
-![tests](https://img.shields.io/badge/tests-125%20passing-brightgreen)
+![tests](https://img.shields.io/badge/tests-159%20passing-brightgreen)
 
 ![Robot Arm UI with the UR5e loaded and the MoveIt panel running](docs/images/app-screenshot.png)
 
@@ -41,8 +41,8 @@ ROS 2 and MoveIt installed, the config package built, config files edited after 
 | 8 | MoveIt config with the Setup Assistant | done |
 | 9 | File manager knows MoveIt (checks, Start/Stop, log) | done |
 | 10 | ROS link: the arm follows `/joint_states` | done (tested with a fake ROS; check once on the real one, see below) |
-| 11 | Forward/inverse kinematics through MoveIt services | next |
-| 12 | Plan and preview a movement (no execution) | planned |
+| 11 | Forward/inverse kinematics through MoveIt services | done (tested with fake services; check once on the real MoveIt, see below) |
+| 12 | Plan and preview a movement (no execution) | next |
 | 13 | Cartesian path through waypoints | planned |
 | 14 | Execute on the simulated controller with status and Stop | planned |
 | 15 | Collision objects in the planning scene | planned |
@@ -107,6 +107,15 @@ In the MoveIt panel at the bottom, the checklist should show your package and al
 
 The link uses its own ROS connection (a separate node called `robot_arm_ui_joint_states`) and only listens; it never sends anything to the robot.
 
+## Try the MoveIt kinematics
+
+1. Do the steps of *Try the ROS link* first (MoveIt started from the app, UR5e open).
+2. A moment after MoveIt is ready the status bar says *MoveIt kinematics are ready*, and **MoveIt** is no longer greyed out in the **Backend** drop-down in the toolbar. (If it stays grey, check in another terminal: `ros2 service list | grep compute_`. You should see `/compute_fk` and `/compute_ik`.)
+3. Choose **Backend: MoveIt**. The tool position in the Joints panel now comes from MoveIt's `/compute_fk`. In the Keyboard teleop tab, tool mode (M) asks MoveIt's `/compute_ik` for each step.
+4. Switch back to **Local** at any time. If MoveIt stops or crashes, the app returns to Local by itself and says so.
+
+The app asks for poses in the robot's base frame and picks the planning group from the config's `.srdf` file (the group that moves most of the robot's joints). The link uses its own node, `robot_arm_ui_moveit_services`. It needs the `ros-jazzy-moveit-msgs` package, which comes with `ros-jazzy-moveit`.
+
 ## Keyboard teleop
 
 The **Keyboard teleop** tab (right side, next to Properties) is on as soon as a robot is loaded. Click once in the 3D view so the window has the keyboard, then:
@@ -130,7 +139,7 @@ Tool mode asks the backend for inverse kinematics 40 times a second, starting fr
 python -m pytest -q
 ```
 
-125 tests. Six extra ones run only when the UR robot files (`ros-jazzy-ur-description`) are installed, and compare our kinematics against Universal Robots' published numbers. The tests include real-process checks of Start/Stop and a check that no ROS program is left running afterwards.
+159 tests. Six extra ones run only when the UR robot files (`ros-jazzy-ur-description`) are installed, and compare our kinematics against Universal Robots' published numbers. The tests include real-process checks of Start/Stop and a check that no ROS program is left running afterwards.
 
 ## Project layout
 
@@ -139,8 +148,8 @@ core/
   teleop.py     what each key does and how far the arm moves (no Qt)
   model/        robot and mesh loading, pose maths
   kinematics/   Jacobian and inverse kinematics (Local backend)
-  backend/      the interface, Local backend, MoveIt placeholder
-  ros/          reads /joint_states from ROS 2 (rclpy) and works out the link status; no Qt
+  backend/      the interface, Local backend, MoveIt backend (kinematics through /compute_fk and /compute_ik)
+  ros/          reads /joint_states and calls MoveIt's /compute_fk and /compute_ik (rclpy); no Qt
   moveit/       readiness checks, config finder, launch command, log hints (no Qt, no ROS needed)
 ui/             main window, 3D viewport, joint panel, MoveIt panel, ROS link controller, teleop panel
 tools/          helper scripts (test mesh generator)
@@ -155,6 +164,7 @@ Conventions: Z up, metres, radians, quaternions as x, y, z, w; roll/pitch/yaw fo
 
 - The Local planner and IK are simple first versions. The Local planner does **not** check for collisions.
 - Keyboard teleop moves the arm in the app only; it does not command the robot or MoveIt yet. Tool mode uses our simple Local IK (the same solver as the Local backend), so near singular poses it stops instead of finding a way round.
+- The MoveIt backend only does kinematics so far (planning is Steps 12 to 14). It was tested against fake MoveIt services; do the check in *Try the MoveIt kinematics* once on the real MoveIt. Each pose readout is a service call, so it can be slower than the Local backend.
 - The ROS link only reads joint angles. It was tested against a fake ROS (no ROS in the test machine); do the check in *Try the ROS link* once on the real one. Planning and executing through MoveIt come in Steps 11 to 14.
 - If the robot file has joints the topic does not publish, those joints keep their last value and the status says so.
 - Windows and macOS without WSL: the viewer and Local backend should run, but MoveIt features are disabled. Only Ubuntu 24.04 (including WSL2) has been tested.
