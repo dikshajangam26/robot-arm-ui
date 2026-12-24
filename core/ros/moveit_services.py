@@ -17,6 +17,7 @@ from core.ros.joint_state_link import NO_ROS_TEXT, LinkError
 FK_SERVICE = "/compute_fk"
 IK_SERVICE = "/compute_ik"
 PLAN_SERVICE = "/plan_kinematic_path"
+SCENE_SERVICE = "/apply_planning_scene"
 PLAN_ATTEMPTS = 3
 JOINT_TOLERANCE = 1e-3
 DEFAULT_TIMEOUT_S = 1.0
@@ -70,9 +71,19 @@ def default_importer() -> SimpleNamespace:
         from moveit_msgs.srv import GetMotionPlan, GetPositionFK, GetPositionIK
     except ImportError as err:
         raise LinkError(NO_MOVEIT_MSGS_TEXT) from err
+    scene = {}
+    try:
+        from geometry_msgs.msg import Pose
+        from moveit_msgs.msg import CollisionObject, PlanningScene
+        from moveit_msgs.srv import ApplyPlanningScene
+        from shape_msgs.msg import SolidPrimitive
+        scene = dict(ApplyPlanningScene=ApplyPlanningScene, CollisionObject=CollisionObject,
+                     PlanningScene=PlanningScene, SolidPrimitive=SolidPrimitive, Pose=Pose)
+    except ImportError:
+        pass                    # obstacles are then reported as unavailable; everything else still works
     return SimpleNamespace(rclpy=rclpy, Context=Context, SingleThreadedExecutor=SingleThreadedExecutor,
                            GetPositionFK=GetPositionFK, GetPositionIK=GetPositionIK, GetMotionPlan=GetMotionPlan,
-                           Constraints=Constraints, JointConstraint=JointConstraint)
+                           Constraints=Constraints, JointConstraint=JointConstraint, **scene)
 
 
 class MoveItServices:
@@ -107,6 +118,11 @@ class MoveItServices:
         Returns (found, joint names, times in seconds, positions per time, message). Raises ServiceError."""
         raise NotImplementedError
 
+    def apply_scene(self, frame: str, add: list, remove: list) -> None:
+        """Add (or replace) the obstacles in `add` (core.scene.Obstacle, positions in `frame`) and delete the
+        obstacle names in `remove` from MoveIt's planning scene. Raises ServiceError."""
+        raise NotImplementedError
+
 
 class RclpyMoveItServices(MoveItServices):
     """Calls /compute_fk and /compute_ik with its own ROS context, so it never disturbs anything else."""
@@ -117,7 +133,7 @@ class RclpyMoveItServices(MoveItServices):
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._ros = None
-        self._context = self._node = self._executor = self._fk = self._ik = self._plan = None
+        self._context = self._node = self._executor = self._fk = self._ik = self._plan = self._scene = None
 
     def start(self) -> None:
         if self._thread is not None:
@@ -130,12 +146,14 @@ class RclpyMoveItServices(MoveItServices):
             fk = node.create_client(ros.GetPositionFK, FK_SERVICE)
             ik = node.create_client(ros.GetPositionIK, IK_SERVICE)
             plan = node.create_client(ros.GetMotionPlan, PLAN_SERVICE)
+            scene = node.create_client(ros.ApplyPlanningScene, SCENE_SERVICE) if hasattr(ros, "ApplyPlanningScene") else None
             executor = ros.SingleThreadedExecutor(context=context)
             executor.add_node(node)
         except Exception as err:   # rclpy raises many kinds of errors here
             raise LinkError(f"Could not connect to ROS 2: {err}") from err
         self._ros, self._context, self._node, self._executor, self._fk, self._ik = ros, context, node, executor, fk, ik
         self._plan = plan
+        self._scene = scene
         self._stop.clear()
         self._thread = threading.Thread(target=self._spin, name="moveit-services", daemon=True)
         self._thread.start()
@@ -254,6 +272,43 @@ class RclpyMoveItServices(MoveItServices):
             return False, [], [], [], "MoveIt returned an empty plan."
         return True, list(path.joint_names), times, positions, "ok"
 
+    def apply_scene(self, frame, add, remove):
+        self._need_started()
+        if self._scene is None:
+            raise ServiceError("This ROS install cannot change MoveIt's planning scene (moveit_msgs ApplyPlanningScene "
+                               "or shape_msgs is missing).")
+        ros = self._ros
+        request = ros.ApplyPlanningScene.Request()
+        scene = ros.PlanningScene()
+        scene.is_diff = True
+        objects = []
+        for ob in add:
+            co = ros.CollisionObject()
+            co.id = ob.name
+            co.header.frame_id = frame
+            kind, dims = ob.primitive()
+            prim = ros.SolidPrimitive()
+            prim.type = kind
+            prim.dimensions = [float(d) for d in dims]
+            pose = ros.Pose()
+            pose.position.x, pose.position.y, pose.position.z = ob.position
+            pose.orientation.w = 1.0
+            co.primitives = [prim]
+            co.primitive_poses = [pose]
+            co.operation = co.ADD
+            objects.append(co)
+        for name in remove:
+            co = ros.CollisionObject()
+            co.id = name
+            co.header.frame_id = frame
+            co.operation = co.REMOVE
+            objects.append(co)
+        scene.world.collision_objects = objects
+        request.scene = scene
+        response = self._call(self._scene, request, "a planning scene change", 3.0)
+        if not response.success:
+            raise ServiceError("MoveIt did not accept the planning scene change.")
+
     def stop(self) -> None:
         if self._thread is None:
             return
@@ -277,6 +332,7 @@ class FakeMoveItServices(MoveItServices):
         self.model = None
         self.calls: list[tuple] = []
         self.fail_with: str | None = None      # set to a message to make every call fail
+        self.scene: dict = {}                  # obstacles by name, as MoveIt would hold them
 
     def start(self) -> None:
         self.started = True
@@ -313,6 +369,15 @@ class FakeMoveItServices(MoveItServices):
         if not result.success:
             return False, {}, ERROR_TEXT[-31]
         return True, dict(result.joints), "ok"
+
+    def apply_scene(self, frame, add, remove):
+        self.calls.append(("scene", frame, [o.name for o in add], list(remove)))
+        if self.fail_with:
+            raise ServiceError(self.fail_with)
+        for name in remove:
+            self.scene.pop(name, None)
+        for ob in add:
+            self.scene[ob.name] = ob
 
     def plan(self, group, start, goal, planning_time_s=5.0, velocity_scale=0.5, acceleration_scale=0.5):
         from core.backend.local import LocalBackend

@@ -27,6 +27,7 @@ class MoveItBackend(RobotBackend):
         self.planning_time_s = 5.0
         self.velocity_scale = 0.5
         self.acceleration_scale = 0.5
+        self._scene_names: set = set()     # the obstacles we have put into MoveIt's planning scene
 
     # ---- connecting ------------------------------------------------------------
     def connect(self) -> None:
@@ -44,6 +45,7 @@ class MoveItBackend(RobotBackend):
         if self.services is not None:
             self.services.stop()
             self.services = None
+        self._scene_names = set()
 
     @property
     def available(self) -> bool:
@@ -99,6 +101,24 @@ class MoveItBackend(RobotBackend):
         joints = dict(start)
         joints.update({n: v for n, v in solution.items() if n in start})
         return IKResult(True, joints, f"Solved by MoveIt (group {self.group}).")
+
+    # ---- obstacles (Step 15) ---------------------------------------------------------
+    def sync_scene(self, obstacles: list) -> int:
+        """Make MoveIt's planning scene hold exactly these obstacles (ours only; others are left alone).
+        Returns how many obstacles are there now. Raises BackendError."""
+        services, model = self._need_ready()
+        wanted = {o.name for o in obstacles}
+        removed = sorted(self._scene_names - wanted)
+        try:
+            services.apply_scene(model.base_link, list(obstacles), removed)
+        except ServiceError as err:
+            raise BackendError(str(err)) from err
+        self._scene_names = wanted
+        return len(wanted)
+
+    def forget_scene(self) -> None:
+        """Call when MoveIt was restarted: its scene is empty again."""
+        self._scene_names = set()
 
     # ---- planning (Step 12) ---------------------------------------------------------
     def plan_to_joints(self, start: dict, goal: dict) -> PlanResult:

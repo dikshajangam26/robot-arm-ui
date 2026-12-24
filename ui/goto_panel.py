@@ -15,6 +15,7 @@ MAX_MM = 3000.0
 
 class GotoPanel(QtWidgets.QWidget):
     targetChanged = QtCore.Signal(object)     # (x, y, z) in metres, or None to hide the marker
+    pickModeChanged = QtCore.Signal(bool)     # 'Click in the 3D view' switched on or off
 
     def __init__(self, get_joints, get_tool_link, get_backend, get_pose, plan_panel, parent=None):
         super().__init__(parent)
@@ -38,6 +39,10 @@ class GotoPanel(QtWidgets.QWidget):
         self.keep_box.setChecked(True)
         self.keep_box.setToolTip("On: the hand stays turned the way it is now. Off: the planner may turn the hand "
                                  "(for example point it down) to reach the point.")
+        self.pick_box = QtWidgets.QCheckBox("Click in the 3D view to pick the point")
+        self.pick_box.setToolTip("Then click the floor, or on an object, in the 3D view. A short click picks; "
+                                 "dragging still turns the camera.")
+        self.pick_box.toggled.connect(self.pickModeChanged)
         self.here_button = QtWidgets.QPushButton("Fill with current tool position")
         self.here_button.clicked.connect(self.fill_current)
         self.go_button = QtWidgets.QPushButton("Go to point")
@@ -51,6 +56,7 @@ class GotoPanel(QtWidgets.QWidget):
         layout.addWidget(self.frame_label)
         layout.addLayout(form)
         layout.addWidget(self.keep_box)
+        layout.addWidget(self.pick_box)
         layout.addWidget(self.here_button)
         layout.addWidget(self.go_button)
         layout.addWidget(self.result_label)
@@ -93,24 +99,39 @@ class GotoPanel(QtWidgets.QWidget):
         if pose is not None:
             self.set_point_m(pose[:3, 3])
 
-    def go(self) -> bool:
-        """Solve for the point, then plan and play the movement. Returns True when the arm is on its way."""
+    def solve(self):
+        """Joint values for the typed point (a GotoResult), or None after showing a message. Moves nothing."""
         if self.model is None or self.following:
-            return False
-        link = self._get_tool_link()
-        backend = self._get_backend()
-        current = dict(self._get_joints())
+            return None
         QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
         try:
-            result = reach_point(backend, link, self.point_m(), current, self.keep_box.isChecked())
+            result = reach_point(self._get_backend(), self._get_tool_link(), self.point_m(), dict(self._get_joints()),
+                                 self.keep_box.isChecked())
         except BackendError as err:
             self.result_label.setText(f"Could not solve: {err}")
-            return False
+            return None
         finally:
             QtWidgets.QApplication.restoreOverrideCursor()
         if not result.success:
             self.result_label.setText(result.message)
+            return None
+        return result
+
+    def on_picked(self, x: float, y: float, z: float) -> None:
+        """A click in the 3D view (pick mode): use that spot, and move the marker there."""
+        if self.model is None or self.following:
+            return
+        self.set_point_m((x, y, z))
+        self.result_label.setText(f"Picked ({x * 1000:.0f}, {y * 1000:.0f}, {z * 1000:.0f}) mm. Press Go to point.")
+
+    def go(self) -> bool:
+        """Solve for the point, then plan and play the movement. Returns True when the arm is on its way."""
+        result = self.solve()
+        if result is None:
             return False
+        link = self._get_tool_link()
+        backend = self._get_backend()
+        current = dict(self._get_joints())
         if not self.plan_panel.plan_between(current, result.joints, play=True):
             self.result_label.setText("The point is reachable, but the movement could not be planned: "
                                       + self.plan_panel.result_label.text())
@@ -124,5 +145,5 @@ class GotoPanel(QtWidgets.QWidget):
 
     def _update_enabled(self) -> None:
         ok = self.model is not None and not self.following
-        for w in (*self.boxes.values(), self.keep_box, self.here_button, self.go_button):
+        for w in (*self.boxes.values(), self.keep_box, self.pick_box, self.here_button, self.go_button):
             w.setEnabled(ok)

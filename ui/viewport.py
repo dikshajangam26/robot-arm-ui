@@ -5,7 +5,7 @@ import math
 
 import numpy as np
 import pyvista as pv
-from PySide6 import QtWidgets
+from PySide6 import QtCore, QtWidgets
 from pyvistaqt import QtInteractor
 
 # name: (direction the camera sits in, up vector). Z is up, like ROS.
@@ -27,6 +27,8 @@ def polydata_from_trimesh(mesh) -> pv.PolyData:
 
 
 class Viewport(QtWidgets.QWidget):
+    pointPicked = QtCore.Signal(float, float, float)    # a click in pick mode: x, y, z in metres
+
     def __init__(self, parent=None):
         super().__init__(parent)
         layout = QtWidgets.QVBoxLayout(self)
@@ -35,12 +37,16 @@ class Viewport(QtWidgets.QWidget):
         layout.addWidget(self.plotter)
         self.plotter.set_background("#2b2f36", top="#4a5160")
         self.plotter.add_axes(line_width=2)  # small gizmo in the corner
+        self.plotter.interactor.installEventFilter(self)   # sees clicks for pick mode; never blocks them
 
         self._objects: dict[str, pv.PolyData] = {}
         self._robot_actors: list[tuple[str, object]] = []  # (link name, actor)
         self._robot_bounds = None
         self._tool_actors: list = []
         self._target_actor = None
+        self._obstacle_names: list[str] = []
+        self._pick_mode = False
+        self._press_pos = None
         self._view = "Isometric"
         self._grid_on = True
         self._axes_on = True
@@ -180,3 +186,81 @@ class Viewport(QtWidgets.QWidget):
     def close(self) -> bool:
         self.plotter.close()
         return super().close()
+
+
+    # ---- clicking a point (Go to point) -----------------------------------------
+    def set_pick_mode(self, on: bool) -> None:
+        """While on, a short left click (not a drag) in the 3D view emits pointPicked with the spot clicked."""
+        self._pick_mode = bool(on)
+        self.plotter.interactor.setCursor(QtCore.Qt.CursorShape.CrossCursor if on else QtCore.Qt.CursorShape.ArrowCursor)
+
+    def pick_world_point(self, x: float, y: float):
+        """The world point under pixel (x, y) (y from the top). It is on the first object hit, else on the floor
+        (z = 0). None when the click is above the horizon."""
+        import vtk
+        from core.pick import ray_hits_plane
+        renderer = self.plotter.renderer
+        height = self.plotter.interactor.height()
+        dpr = self.plotter.interactor.devicePixelRatioF()
+        vx, vy = x * dpr, (height - y) * dpr
+        picker = vtk.vtkCellPicker()
+        picker.SetTolerance(0.001)
+        if picker.Pick(vx, vy, 0, renderer) and picker.GetCellId() >= 0:
+            return tuple(float(v) for v in picker.GetPickPosition())
+        def world(z):
+            renderer.SetDisplayPoint(vx, vy, z)
+            renderer.DisplayToWorld()
+            w = renderer.GetWorldPoint()
+            return np.array(w[:3]) / (w[3] if w[3] else 1.0)
+        hit = ray_hits_plane(world(0.0), world(1.0), 0.0)
+        return None if hit is None else tuple(float(v) for v in hit)
+
+    def eventFilter(self, obj, event):
+        if self._pick_mode and obj is self.plotter.interactor:
+            kind = event.type()
+            if kind == QtCore.QEvent.Type.MouseButtonPress and event.button() == QtCore.Qt.MouseButton.LeftButton:
+                self._press_pos = event.position()
+            elif kind == QtCore.QEvent.Type.MouseButtonRelease and event.button() == QtCore.Qt.MouseButton.LeftButton \
+                    and self._press_pos is not None:
+                moved = (event.position() - self._press_pos).manhattanLength()
+                self._press_pos = None
+                if moved < 5:
+                    point = self.pick_world_point(event.position().x(), event.position().y())
+                    if point is not None:
+                        self.pointPicked.emit(*point)
+        return False            # never swallow the event: rotating the camera keeps working
+
+    # ---- obstacles (Step 15) and path (Step 13) --------------------------------------
+    def set_obstacles(self, obstacles) -> None:
+        for name in self._obstacle_names:
+            self.plotter.remove_actor(name)
+        self._obstacle_names = []
+        for ob in obstacles:
+            if ob.kind == "box":
+                mesh = pv.Cube(center=ob.position, x_length=ob.size[0], y_length=ob.size[1], z_length=ob.size[2])
+            elif ob.kind == "sphere":
+                mesh = pv.Sphere(radius=ob.size[0], center=ob.position)
+            else:
+                mesh = pv.Cylinder(center=ob.position, direction=(0, 0, 1), radius=ob.size[0], height=ob.size[1])
+            name = f"obstacle_{ob.name}"
+            self.plotter.add_mesh(mesh, name=name, color="#d9534f", opacity=0.55, reset_camera=False)
+            self._obstacle_names.append(name)
+        self.plotter.render()
+
+    def set_path_line(self, points) -> None:
+        """Draw the tool's planned route as a blue line (list of (x, y, z)), or hide it with None."""
+        self.plotter.remove_actor("path_line")
+        if points is not None and len(points) >= 2:
+            self.plotter.add_mesh(pv.lines_from_points(np.asarray(points, float)), name="path_line", color="#1d9bf0",
+                                  line_width=3, pickable=False, reset_camera=False, lighting=False)
+        self.plotter.render()
+
+    def set_waypoint_markers(self, points) -> None:
+        """Small green balls at the waypoints (list of (x, y, z)), or none with an empty list."""
+        self.plotter.remove_actor("waypoint_markers")
+        if points:
+            balls = pv.PolyData()
+            for p in points:
+                balls = balls.merge(pv.Sphere(radius=0.015, center=tuple(float(v) for v in p)))
+            self.plotter.add_mesh(balls, name="waypoint_markers", color="#2ecc71", pickable=False, reset_camera=False)
+        self.plotter.render()

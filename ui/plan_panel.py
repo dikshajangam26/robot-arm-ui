@@ -122,6 +122,24 @@ class PlanPanel(QtWidgets.QWidget):
             self.play()
         return ok
 
+    def show_plan(self, result, label: str, play: bool = True) -> bool:
+        """Use a plan made elsewhere (for example a path through waypoints): show it, and play it from its start."""
+        if self.model is None or self.following or result is None or not result.success:
+            return False
+        self.stop()
+        t = result.trajectory
+        self.start, self.goal = t.point(0), t.point(len(t.times) - 1)
+        self.result = result
+        self._t = 0.0
+        self._refresh_labels()
+        self.result_label.setText(label)
+        self._update_timeline()
+        self._update_enabled()
+        self._show(0.0)
+        if play:
+            self.play()
+        return True
+
     def plan(self) -> bool:
         """Ask the backend for a motion. Returns True when there is a plan to play."""
         if self.model is None or self.start is None or self.goal is None:

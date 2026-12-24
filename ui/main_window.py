@@ -14,6 +14,11 @@ from core.model.robot_loader import (ROBOT_SUFFIXES, RobotLoadError, RobotModel,
 from ui.joint_panel import JointPanel
 from ui.goto_panel import GotoPanel
 from ui.plan_panel import PlanPanel
+from ui.waypoint_panel import WaypointPanel
+from ui.run_panel import RunPanel
+from ui.obstacle_panel import ObstaclePanel
+from core.project import Project, ProjectError, SUFFIX, load_project, save_project
+from core.ros.trajectory_executor import RclpyTrajectoryExecutor
 from ui.teleop_panel import TeleopPanel
 from core.moveit.config_package import best_group, parse_srdf
 from core.ros.joint_state_link import LinkError
@@ -33,8 +38,11 @@ DEFAULT_MOVEIT_FOLDER = PROJECT_ROOT / "ros_ws" / "src"   # where the MoveIt Set
 
 
 class MainWindow(QtWidgets.QMainWindow):
-    def __init__(self, source_factory=None, services_factory=None):
+    def __init__(self, source_factory=None, services_factory=None, executor_factory=None):
         super().__init__()
+        self._executor_factory = executor_factory or RclpyTrajectoryExecutor
+        self.robot_path: str | None = None
+        self.robot_args: dict = {}
         self.setWindowTitle("Robot Arm UI")
         self.resize(1280, 800)
         self.settings = QtCore.QSettings("Spaceborn", "RobotArmUI")
@@ -122,6 +130,18 @@ class MainWindow(QtWidgets.QMainWindow):
         self.goto_dock = goto_dock
         self.addDockWidget(QtCore.Qt.DockWidgetArea.RightDockWidgetArea, goto_dock)
         self.tabifyDockWidget(props_dock, goto_dock)
+        self.viewport.pointPicked.connect(self.goto_panel.on_picked)
+        self.goto_panel.pickModeChanged.connect(self.viewport.set_pick_mode)
+        self.waypoint_panel = WaypointPanel(self.joint_panel.values, self.joint_panel.tool_link, lambda: self.backend,
+                                            self.plan_panel, self.goto_panel)
+        self.waypoint_panel.waypointsChanged.connect(self.viewport.set_waypoint_markers)
+        self.waypoint_panel.pathPlanned.connect(self.viewport.set_path_line)
+        self.waypoint_dock = self._add_tab_dock("Waypoints", "waypointDock", self.waypoint_panel, props_dock)
+        self.obstacle_panel = ObstaclePanel(lambda: self.backend.name, self._sync_obstacles)
+        self.obstacle_panel.obstaclesChanged.connect(self.viewport.set_obstacles)
+        self.obstacle_dock = self._add_tab_dock("Obstacles", "obstacleDock", self.obstacle_panel, props_dock)
+        self.run_panel = RunPanel(lambda: self._executor_factory(), lambda: self.plan_panel.result, self.plan_panel)
+        self.run_dock = self._add_tab_dock("Run on robot", "runDock", self.run_panel, props_dock)
         goto_dock.raise_()
         self.moveit_panel = MoveItPanel(folders, str(self.settings.value("moveit_package", "") or ""))
         self.moveit_panel.foldersChanged.connect(self._save_moveit_folders)
@@ -134,6 +154,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self.resizeDocks([self.moveit_dock], [250], QtCore.Qt.Orientation.Vertical)
         self.resizeDocks([scene_dock, props_dock], [280, 400], QtCore.Qt.Orientation.Horizontal)
         self.resizeDocks([props_dock, joints_dock], [300, 500], QtCore.Qt.Orientation.Vertical)
+
+    def _add_tab_dock(self, title: str, name: str, widget, tab_with) -> QtWidgets.QDockWidget:
+        dock = QtWidgets.QDockWidget(title, self)
+        dock.setObjectName(name)
+        dock.setWidget(widget)
+        self.addDockWidget(QtCore.Qt.DockWidgetArea.RightDockWidgetArea, dock)
+        self.tabifyDockWidget(tab_with, dock)
+        return dock
 
     def _make_actions(self) -> None:
         def act(text, slot, shortcut=None, checkable=False, checked=False):
@@ -155,6 +183,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.open_act = act("Open mesh...", self.open_dialog, "Ctrl+O")
         self.remove_act = act("Remove selected object", self.remove_selected, "Delete")
         self.clear_act = act("Clear all objects", self.clear_objects)
+        self.save_project_act = act("Save project...", self.save_project_dialog, "Ctrl+S")
+        self.open_project_act = act("Open project...", self.open_project_dialog, "Ctrl+Shift+O")
         self.quit_act = act("Quit", self.close, "Ctrl+Q")
         self.grid_act = act("Floor grid", self.viewport.set_grid_visible, checkable=True, checked=True)
         self.axes_act = act("Origin axes", self.viewport.set_axes_visible, checkable=True, checked=True)
@@ -181,6 +211,8 @@ class MainWindow(QtWidgets.QMainWindow):
         file_menu.addSeparator()
         file_menu.addActions([self.open_act, self.remove_act, self.clear_act])
         file_menu.addSeparator()
+        file_menu.addActions([self.save_project_act, self.open_project_act])
+        file_menu.addSeparator()
         file_menu.addAction(self.quit_act)
         view_menu = self.menuBar().addMenu("&View")
         view_menu.addActions(self.view_acts)
@@ -189,6 +221,8 @@ class MainWindow(QtWidgets.QMainWindow):
         view_menu.addSeparator()
         view_menu.addAction(self.moveit_dock.toggleViewAction())
         view_menu.addAction(self.teleop_dock.toggleViewAction())
+        for dock in (self.waypoint_dock, self.obstacle_dock, self.run_dock):
+            view_menu.addAction(dock.toggleViewAction())
         robot_menu = self.menuBar().addMenu("&Robot")
         robot_menu.addAction(self.follow_act)
         self._refresh_recent_menu()
@@ -270,6 +304,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.stop_following()
         self.robot = model
+        self.robot_path, self.robot_args = str(path), dict(args or {})
         for backend in self.backends.values():
             backend.set_robot(model)
         self._update_moveit_group()
@@ -280,6 +315,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.teleop_panel.set_robot(model)
         self.plan_panel.set_robot(model)
         self.goto_panel.set_robot(model)
+        self.waypoint_panel.set_robot(model)
+        self.obstacle_panel.set_robot(model)
+        self.run_panel.set_robot(model)
         self.moveit_panel.set_robot(model)
         self._apply_pose()
         self.setWindowTitle(f"Robot Arm UI - {model.name}")
@@ -293,6 +331,66 @@ class MainWindow(QtWidgets.QMainWindow):
             f"Loaded robot '{model.name}': {len(model.links)} links, {len(model.movable_joints)} movable joints, "
             f"{errors} error(s), {warns} warning(s)")
         return True
+
+    def _sync_obstacles(self, obstacles: list) -> str:
+        """Send the obstacles to MoveIt's planning scene. Returns the sentence the Obstacles tab shows."""
+        try:
+            count = self.moveit_backend.sync_scene(obstacles)
+        except BackendError as err:
+            return f"MoveIt did not take the obstacles: {err}"
+        return f"MoveIt's planning scene holds {count} obstacle(s); the planner keeps clear of them."
+
+    # ---- project files (waypoints, obstacles, target point, options) ----------------
+    def save_project_to(self, path: str) -> bool:
+        point = self.goto_panel.point_m() if self.robot is not None else None
+        project = Project(self.robot_path, self.robot_args, list(self.waypoint_panel.waypoints),
+                          list(self.obstacle_panel.obstacles), tuple(point) if point is not None else None,
+                          self.waypoint_panel.loop_box.isChecked(), self.waypoint_panel.straight_box.isChecked())
+        try:
+            save_project(path, project)
+        except (ProjectError, OSError) as err:
+            QtWidgets.QMessageBox.warning(self, "Cannot save project", str(err))
+            return False
+        self.statusBar().showMessage(f"Saved project {Path(path).name}", 8000)
+        return True
+
+    def open_project_from(self, path: str) -> bool:
+        try:
+            project = load_project(path)
+        except (ProjectError, OSError) as err:
+            QtWidgets.QMessageBox.warning(self, "Cannot open project", str(err))
+            return False
+        if project.robot_path and project.robot_path != self.robot_path:
+            if not Path(project.robot_path).exists():
+                QtWidgets.QMessageBox.warning(self, "Cannot open project",
+                                              f"The robot file in this project is missing:\n{project.robot_path}")
+                return False
+            if not self.load_robot_file(project.robot_path, project.robot_args):
+                return False
+        self.waypoint_panel.set_waypoints(project.waypoints)
+        self.waypoint_panel.loop_box.setChecked(project.loop)
+        self.waypoint_panel.straight_box.setChecked(project.straight)
+        self.obstacle_panel.set_obstacles(project.obstacles)
+        if project.goto_point_m is not None and self.robot is not None:
+            self.goto_panel.set_point_m(project.goto_point_m)
+        self.statusBar().showMessage(
+            f"Opened project {Path(path).name}: {len(project.waypoints)} waypoint(s), "
+            f"{len(project.obstacles)} obstacle(s).", 8000)
+        return True
+
+    def save_project_dialog(self) -> None:
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Save project", self._last_dir(),
+                                                        f"Robot Arm UI project (*{SUFFIX})")
+        if path:
+            if not path.endswith(SUFFIX):
+                path += SUFFIX
+            self.save_project_to(path)
+
+    def open_project_dialog(self) -> None:
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Open project", self._last_dir(),
+                                                        f"Robot Arm UI project (*{SUFFIX} *.json)")
+        if path:
+            self.open_project_from(path)
 
     def _current_tool_pose(self):
         """The 4x4 pose of the chosen tool link now, in the base frame (None with no robot)."""
@@ -338,6 +436,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.statusBar().showMessage(str(err), 15000)
             return
         self.goto_panel.set_following(True)
+        self.waypoint_panel.set_following(True)
+        self.run_panel.set_following(True)
         self.plan_panel.set_following(True)      # first: it stops a running preview, which unlocks the sliders
         self.joint_panel.set_following(True)
         self.teleop_panel.set_following(True)
@@ -347,6 +447,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.joint_panel.set_following(False)
         self.teleop_panel.set_following(False)
         self.goto_panel.set_following(False)
+        self.waypoint_panel.set_following(False)
+        self.run_panel.set_following(False)
         self.plan_panel.set_following(False)
         self._set_follow_checked(False)
 
@@ -395,6 +497,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self._backend_poll.stop()
             self._refresh_backend_combo()
             self.statusBar().showMessage("MoveIt kinematics are ready: choose Backend > MoveIt to use them.", 10000)
+            self.moveit_backend.forget_scene()          # a fresh MoveIt starts with an empty scene
+            self.obstacle_panel.resync()
         elif self._poll_tries >= 40:            # about 20 seconds
             self._backend_poll.stop()
             self._refresh_backend_combo()
@@ -413,6 +517,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self._apply_pose()
         self.moveit_backend.disconnect()
         self._refresh_backend_combo()
+        self.obstacle_panel.resync()
 
     def _update_moveit_group(self) -> None:
         """Tell the MoveIt backend which planning group moves the loaded robot (read from the config's .srdf)."""
@@ -444,6 +549,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.backend = backend
         self.backend_label.setText(backend.status_text)
         self._apply_pose()
+        self.waypoint_panel._emit_markers()
+        self.obstacle_panel.resync()
 
     def _fill_robot_tree(self, model: RobotModel) -> None:
         self.robot_item.takeChildren()
@@ -485,6 +592,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.teleop_panel.set_robot(None)
         self.plan_panel.set_robot(None)
         self.goto_panel.set_robot(None)
+        self.waypoint_panel.set_robot(None)
+        self.obstacle_panel.set_robot(None)
+        self.run_panel.set_robot(None)
+        self.robot_path, self.robot_args = None, {}
         self.moveit_panel.set_robot(None)
         self.viewport.set_view(self.viewport._view)
         self.robot_item.takeChildren()
@@ -638,6 +749,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
         self.settings.setValue("geometry", self.saveGeometry())
         self.link.stop()
+        self.run_panel.disconnect_controller()
         self._backend_poll.stop()
         self.moveit_backend.disconnect()
         self.moveit_panel.shutdown()        # never leave RViz / move_group running behind a closed window
