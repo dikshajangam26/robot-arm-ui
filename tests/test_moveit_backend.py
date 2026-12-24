@@ -13,8 +13,8 @@ from core.backend import BackendError, LocalBackend, MoveItBackend
 from core.model.robot_loader import load_robot
 from core.moveit.config_package import best_group, parse_srdf
 from core.ros.joint_state_link import LinkError
-from core.ros.moveit_services import (ERROR_TEXT, FK_SERVICE, IK_SERVICE, FakeMoveItServices, RclpyMoveItServices,
-                                      ServiceError, default_importer)
+from core.ros.moveit_services import (ERROR_TEXT, FK_SERVICE, IK_SERVICE, PLAN_SERVICE, FakeMoveItServices,
+                                      RclpyMoveItServices, ServiceError, default_importer)
 from core.teleop import FRAME_BASE, jog_tool
 from tests.test_backend import ARM_6
 
@@ -38,6 +38,21 @@ def make_request():
             robot_state=SimpleNamespace(joint_state=SimpleNamespace(name=[], position=[])),
             pose_stamped=SimpleNamespace(header=SimpleNamespace(frame_id=""), pose=SimpleNamespace(
                 position=SimpleNamespace(x=0, y=0, z=0), orientation=SimpleNamespace(x=0, y=0, z=0, w=1)))))
+
+
+def make_plan_request():
+    state = lambda: SimpleNamespace(joint_state=SimpleNamespace(name=[], position=[]), is_diff=True)
+    return SimpleNamespace(motion_plan_request=SimpleNamespace(
+        group_name="", start_state=state(), goal_constraints=[], num_planning_attempts=0, allowed_planning_time=0.0,
+        max_velocity_scaling_factor=0.0, max_acceleration_scaling_factor=0.0))
+
+
+def plan_reply(code=1, names=("j1", "j2"), points=((0.0, (0.0, 0.0)), (1.5, (0.5, -0.5)))):
+    pts = [SimpleNamespace(time_from_start=SimpleNamespace(sec=int(t), nanosec=int(round((t - int(t)) * 1e9))),
+                           positions=list(q)) for t, q in points]
+    return SimpleNamespace(motion_plan_response=SimpleNamespace(
+        error_code=SimpleNamespace(val=code),
+        trajectory=SimpleNamespace(joint_trajectory=SimpleNamespace(joint_names=list(names), points=pts))))
 
 
 class FakeFuture:
@@ -115,9 +130,10 @@ def ik_reply(code=1, names=("j1", "j2", "extra"), values=(0.5, -0.5, 9.0)):
                            solution=SimpleNamespace(joint_state=SimpleNamespace(name=list(names), position=list(values))))
 
 
-def fake_ros(fk=None, ik=None):
+def fake_ros(fk=None, ik=None, plan=None):
     clients = {FK_SERVICE: FakeClient(FK_SERVICE, fk if fk is not None else fk_reply()),
-               IK_SERVICE: FakeClient(IK_SERVICE, ik if ik is not None else ik_reply())}
+               IK_SERVICE: FakeClient(IK_SERVICE, ik if ik is not None else ik_reply()),
+               PLAN_SERVICE: FakeClient(PLAN_SERVICE, plan if plan is not None else plan_reply())}
     made = SimpleNamespace(clients=clients, nodes=[])
 
     def create_node(name, context=None):
@@ -127,7 +143,11 @@ def fake_ros(fk=None, ik=None):
 
     ros = SimpleNamespace(rclpy=SimpleNamespace(init=lambda context=None: None, create_node=create_node),
                           Context=FakeContext, SingleThreadedExecutor=FakeExecutor,
-                          GetPositionFK=SimpleNamespace(Request=make_request), GetPositionIK=SimpleNamespace(Request=make_request))
+                          GetPositionFK=SimpleNamespace(Request=make_request), GetPositionIK=SimpleNamespace(Request=make_request),
+                          GetMotionPlan=SimpleNamespace(Request=make_plan_request),
+                          Constraints=lambda: SimpleNamespace(joint_constraints=[]),
+                          JointConstraint=lambda: SimpleNamespace(joint_name="", position=0.0, tolerance_above=0.0,
+                                                                  tolerance_below=0.0, weight=0.0))
     return (lambda: ros), made
 
 
@@ -193,7 +213,7 @@ def test_ik_failures_come_back_as_a_readable_message(code):
 
 
 def test_fk_error_code_raises_a_service_error():
-    importer, _ = fake_ros(fk=fk_reply(-17))
+    importer, _ = fake_ros(fk=fk_reply(-18))
     svc = RclpyMoveItServices(importer=importer)
     svc.start()
     try:
@@ -341,13 +361,6 @@ def test_service_trouble_becomes_a_backend_error_the_window_can_show(backend):
         backend.forward_kinematics(BENT, "tool")
     with pytest.raises(BackendError, match="did not answer"):
         backend.inverse_kinematics(np.eye(4), "tool", BENT)
-
-
-def test_planning_is_for_a_later_step(backend):
-    with pytest.raises(BackendError, match="later step"):
-        backend.plan_to_joints(BENT, BENT)
-    with pytest.raises(BackendError, match="later step"):
-        backend.plan_to_pose(BENT, np.eye(4), "tool")
 
 
 def test_teleop_tool_mode_works_through_the_moveit_backend(arm, backend):
