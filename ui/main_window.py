@@ -12,6 +12,8 @@ from core.model.mesh_io import SUPPORTED, MeshLoadError, MeshReport, load_mesh
 from core.model.robot_loader import (ROBOT_SUFFIXES, RobotLoadError, RobotModel, load_robot,
                                      parse_xacro_args)
 from ui.joint_panel import JointPanel
+from ui.goto_panel import GotoPanel
+from ui.plan_panel import PlanPanel
 from ui.teleop_panel import TeleopPanel
 from core.moveit.config_package import best_group, parse_srdf
 from core.ros.joint_state_link import LinkError
@@ -102,7 +104,25 @@ class MainWindow(QtWidgets.QMainWindow):
         self.teleop_dock = teleop_dock
         self.addDockWidget(QtCore.Qt.DockWidgetArea.RightDockWidgetArea, teleop_dock)
         self.tabifyDockWidget(props_dock, teleop_dock)
-        teleop_dock.raise_()
+        self.plan_panel = PlanPanel(self.joint_panel.values, lambda: self.backend)
+        self.plan_panel.jointsRequested.connect(self.joint_panel.set_values)
+        self.plan_panel.playingChanged.connect(self._on_preview_playing)
+        plan_dock = QtWidgets.QDockWidget("Plan and preview", self)
+        plan_dock.setObjectName("planDock")
+        plan_dock.setWidget(self.plan_panel)
+        self.plan_dock = plan_dock
+        self.addDockWidget(QtCore.Qt.DockWidgetArea.RightDockWidgetArea, plan_dock)
+        self.tabifyDockWidget(props_dock, plan_dock)
+        self.goto_panel = GotoPanel(self.joint_panel.values, self.joint_panel.tool_link, lambda: self.backend,
+                                    self._current_tool_pose, self.plan_panel)
+        self.goto_panel.targetChanged.connect(self.viewport.set_target_marker)
+        goto_dock = QtWidgets.QDockWidget("Go to point", self)
+        goto_dock.setObjectName("gotoDock")
+        goto_dock.setWidget(self.goto_panel)
+        self.goto_dock = goto_dock
+        self.addDockWidget(QtCore.Qt.DockWidgetArea.RightDockWidgetArea, goto_dock)
+        self.tabifyDockWidget(props_dock, goto_dock)
+        goto_dock.raise_()
         self.moveit_panel = MoveItPanel(folders, str(self.settings.value("moveit_package", "") or ""))
         self.moveit_panel.foldersChanged.connect(self._save_moveit_folders)
         self.moveit_panel.packageChanged.connect(lambda path: self.settings.setValue("moveit_package", path))
@@ -258,6 +278,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._fill_robot_tree(model)
         self.joint_panel.set_robot(model)
         self.teleop_panel.set_robot(model)
+        self.plan_panel.set_robot(model)
+        self.goto_panel.set_robot(model)
         self.moveit_panel.set_robot(model)
         self._apply_pose()
         self.setWindowTitle(f"Robot Arm UI - {model.name}")
@@ -271,6 +293,12 @@ class MainWindow(QtWidgets.QMainWindow):
             f"Loaded robot '{model.name}': {len(model.links)} links, {len(model.movable_joints)} movable joints, "
             f"{errors} error(s), {warns} warning(s)")
         return True
+
+    def _current_tool_pose(self):
+        """The 4x4 pose of the chosen tool link now, in the base frame (None with no robot)."""
+        if self.robot is None:
+            return None
+        return self.backend.forward_kinematics(self.joint_panel.values(), self.joint_panel.tool_link())
 
     def _apply_pose(self) -> None:
         """Move the drawn robot to the slider values and update the tool readout."""
@@ -309,6 +337,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.link_label.setText("ROS link: unavailable")
             self.statusBar().showMessage(str(err), 15000)
             return
+        self.goto_panel.set_following(True)
+        self.plan_panel.set_following(True)      # first: it stops a running preview, which unlocks the sliders
         self.joint_panel.set_following(True)
         self.teleop_panel.set_following(True)
 
@@ -316,7 +346,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self.link.stop()
         self.joint_panel.set_following(False)
         self.teleop_panel.set_following(False)
+        self.goto_panel.set_following(False)
+        self.plan_panel.set_following(False)
         self._set_follow_checked(False)
+
+    def _on_preview_playing(self, playing: bool) -> None:
+        """While a planned motion plays, the sliders and the keys are locked so nothing fights the preview."""
+        self.joint_panel.set_following(playing)
+        self.teleop_panel.set_following(playing)
 
     def _on_link_joints(self, values: dict) -> None:
         self.joint_panel.set_values(values)
@@ -446,6 +483,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.viewport.set_tool_frame(None)
         self.joint_panel.clear()
         self.teleop_panel.set_robot(None)
+        self.plan_panel.set_robot(None)
+        self.goto_panel.set_robot(None)
         self.moveit_panel.set_robot(None)
         self.viewport.set_view(self.viewport._view)
         self.robot_item.takeChildren()

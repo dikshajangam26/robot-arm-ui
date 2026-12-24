@@ -8,12 +8,11 @@ from __future__ import annotations
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from core.backend.base import BackendError, IKResult, RobotBackend
+from core.backend.base import BackendError, IKResult, PlanResult, RobotBackend, Trajectory
 from core.ros.moveit_services import MoveItServices, RclpyMoveItServices, ServiceError
 
 NOT_CONNECTED = "MoveIt is not connected. Start MoveIt in the MoveIt panel first."
 NO_GROUP = "No planning group chosen for this robot. Check the MoveIt panel and its configuration."
-PLANNING_LATER = "Planning through MoveIt comes in a later step (12 to 14)."
 
 
 class MoveItBackend(RobotBackend):
@@ -24,6 +23,10 @@ class MoveItBackend(RobotBackend):
         self.services: MoveItServices | None = None
         self.model = None
         self.group: str | None = None      # the MoveIt planning group that moves this robot
+        self.group_joints: set | None = None    # the joints of that group (None: use every movable joint)
+        self.planning_time_s = 5.0
+        self.velocity_scale = 0.5
+        self.acceleration_scale = 0.5
 
     # ---- connecting ------------------------------------------------------------
     def connect(self) -> None:
@@ -59,7 +62,7 @@ class MoveItBackend(RobotBackend):
         if self.services is not None:
             self.services.set_model(model)
         if model is None:
-            self.group = None
+            self.group = self.group_joints = None
 
     # ---- kinematics ---------------------------------------------------------------
     def _need_ready(self):
@@ -97,9 +100,29 @@ class MoveItBackend(RobotBackend):
         joints.update({n: v for n, v in solution.items() if n in start})
         return IKResult(True, joints, f"Solved by MoveIt (group {self.group}).")
 
-    # ---- planning (later steps) -----------------------------------------------------
-    def plan_to_joints(self, start, goal):
-        raise BackendError(PLANNING_LATER)
+    # ---- planning (Step 12) ---------------------------------------------------------
+    def plan_to_joints(self, start: dict, goal: dict) -> PlanResult:
+        """Ask MoveIt (OMPL) for a collision-free motion. It is only planned, never executed."""
+        services, model = self._need_ready()
+        if not self.group:
+            raise BackendError(NO_GROUP)
+        names = {j.name for j in model.movable_joints}
+        wanted = self.group_joints if self.group_joints else names
+        full_start = {n: float(start.get(n, 0.0)) for n in names}
+        goal_joints = {n: float(v) for n, v in goal.items() if n in wanted}
+        try:
+            found, joint_names, times, positions, message = services.plan(
+                self.group, full_start, goal_joints, self.planning_time_s, self.velocity_scale, self.acceleration_scale)
+        except ServiceError as err:
+            raise BackendError(str(err)) from err
+        if not found:
+            return PlanResult(False, None, message)
+        trajectory = Trajectory(joint_names, np.array(times, float), np.array(positions, float).reshape(len(times), -1))
+        return PlanResult(True, trajectory, f"Planned by MoveIt: {len(times)} points over {trajectory.duration:.2f} s "
+                                            f"(group {self.group}).")
 
-    def plan_to_pose(self, start, target, link):
-        raise BackendError(PLANNING_LATER)
+    def plan_to_pose(self, start: dict, target: np.ndarray, link: str) -> PlanResult:
+        result = self.inverse_kinematics(target, link, seed=start)
+        if not result.success:
+            return PlanResult(False, None, result.message)
+        return self.plan_to_joints(start, result.joints)

@@ -19,6 +19,7 @@ VIEWS = {
 }
 AXIS_LENGTH_M = 0.3
 TOOL_AXIS_LENGTH_M = 0.08
+TARGET_RADIUS_M = 0.02
 
 
 def polydata_from_trimesh(mesh) -> pv.PolyData:
@@ -39,6 +40,7 @@ class Viewport(QtWidgets.QWidget):
         self._robot_actors: list[tuple[str, object]] = []  # (link name, actor)
         self._robot_bounds = None
         self._tool_actors: list = []
+        self._target_actor = None
         self._view = "Isometric"
         self._grid_on = True
         self._axes_on = True
@@ -131,6 +133,17 @@ class Viewport(QtWidgets.QWidget):
             actor.visibility = matrix is not None
             if matrix is not None:
                 actor.user_matrix = np.asarray(matrix, dtype=float)
+        self.plotter.render()
+
+    def set_target_marker(self, point) -> None:
+        """Show an orange ball at (x, y, z) metres, or hide it with None. Marks where 'Go to point' is sending the tool."""
+        if self._target_actor is not None:
+            self.plotter.remove_actor("target_marker")
+            self._target_actor = None
+        if point is not None:
+            ball = pv.Sphere(radius=TARGET_RADIUS_M, center=tuple(float(v) for v in point))
+            self._target_actor = self.plotter.add_mesh(ball, color="#ff8c1a", name="target_marker", pickable=False,
+                                                       reset_camera=False)
         self.plotter.render()
 
     def clear_robot(self) -> None:
